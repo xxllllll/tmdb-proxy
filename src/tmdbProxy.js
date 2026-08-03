@@ -7,6 +7,7 @@ const DEFAULT_TMDB_IMAGE_BASE_URL = 'https://image.tmdb.org';
 const DEFAULT_CACHE_DURATION_MS = 10 * 60 * 1000;
 const DEFAULT_MAX_CACHE_SIZE = 1000;
 const DEFAULT_MAX_CACHE_BODY_BYTES = 1024 * 1024;
+const UPSTREAM_RETRY_DELAY_MS = 50;
 
 const hopByHopHeaders = new Set([
     'connection',
@@ -58,6 +59,34 @@ function sendJson(res, statusCode, body) {
     res.statusCode = statusCode;
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.end(JSON.stringify(body));
+}
+
+// 回传上游响应体：axios 只在上游是 JSON 时把 data 解析成对象，
+// 其余情况是 string/Buffer，必须原样写出，并保留 copyUpstreamHeaders 设过的上游 Content-Type。
+function sendUpstreamBody(res, statusCode, data) {
+    res.statusCode = statusCode;
+
+    const hasContentType = Boolean(res.getHeader('Content-Type'));
+
+    if (data === undefined) {
+        res.end();
+        return;
+    }
+
+    if (Buffer.isBuffer(data)) {
+        if (!hasContentType) res.setHeader('Content-Type', 'application/octet-stream');
+        res.end(data);
+        return;
+    }
+
+    if (typeof data === 'string') {
+        if (!hasContentType) res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end(data);
+        return;
+    }
+
+    if (!hasContentType) res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.end(JSON.stringify(data));
 }
 
 function logLine(level, event, fields) {
@@ -232,7 +261,7 @@ function createTmdbProxyHandler(options = {}) {
     const cacheMissSingleflight =
         typeof options.cacheMissSingleflight === 'boolean'
             ? options.cacheMissSingleflight
-            : process.env.CACHE_MISS_SINGLEFLIGHT === 'true';
+            : process.env.CACHE_MISS_SINGLEFLIGHT !== 'false';
 
     const accessLogSampleRate = toRatio(process.env.ACCESS_LOG_SAMPLE_RATE, 1);
 
@@ -293,9 +322,39 @@ function createTmdbProxyHandler(options = {}) {
             upstreamRequestOptions.agent = upstreamHttpsAgent;
         }
 
-        const upstreamReq = https.request(
-            upstreamRequestOptions,
-            (upstreamRes) => {
+        // GET/HEAD 没有请求体，可以安全重试；其余方法要把 req 透传给上游，只能发一次。
+        const isIdempotent = ['GET', 'HEAD'].includes(req.method);
+        const maxAttempts = isIdempotent ? 2 : 1;
+
+        let clientGone = false;
+        res.on('close', () => {
+            clientGone = true;
+        });
+
+        const failGateway = (error) => {
+            ctx.error = error?.message || 'upstream_error';
+            logLine('error', 'image.upstream_error', {
+                ...ctx,
+                ...formatErrorForLog(error)
+            });
+            // 已经开始回传响应体时无法再改状态码/头，只能断开连接，否则会抛 ERR_HTTP_HEADERS_SENT。
+            if (res.headersSent) {
+                if (!res.writableEnded) res.destroy();
+                return;
+            }
+            if (res.writableEnded || res.destroyed) {
+                return;
+            }
+            res.removeHeader('Content-Length');
+            res.removeHeader('Content-Encoding');
+            setCorsHeaders(res);
+            sendJson(res, 502, { error: 'Bad Gateway', details: error?.message || 'upstream_error' });
+        };
+
+        const attempt = (attemptNumber) => {
+            ctx.upstream_attempts = attemptNumber;
+
+            const upstreamReq = https.request(upstreamRequestOptions, (upstreamRes) => {
                 ctx.upstream_status = upstreamRes.statusCode || 502;
                 res.statusCode = upstreamRes.statusCode || 502;
                 copyUpstreamHeaders(res, upstreamRes.headers, {
@@ -303,18 +362,42 @@ function createTmdbProxyHandler(options = {}) {
                     includeContentEncoding: true
                 });
                 setCorsHeaders(res);
+                // pipe 不会转发上游的错误，中途断流必须显式处理，否则响应永远不结束。
+                upstreamRes.on('error', failGateway);
                 upstreamRes.pipe(res);
+            });
+
+            upstreamReq.on('error', (error) => {
+                const code = error?.code || error?.cause?.code;
+                const canRetry =
+                    attemptNumber < maxAttempts &&
+                    code === 'ECONNRESET' &&
+                    !clientGone &&
+                    !res.headersSent &&
+                    !res.writableEnded;
+
+                if (!canRetry) {
+                    failGateway(error);
+                    return;
+                }
+
+                ctx.upstream_retry_reason = 'ECONNRESET';
+                ctx.upstream_retry_delay_ms = UPSTREAM_RETRY_DELAY_MS;
+                sleep(UPSTREAM_RETRY_DELAY_MS).then(() => {
+                    if (clientGone || res.headersSent || res.writableEnded) return;
+                    attempt(attemptNumber + 1);
+                });
+            });
+
+            if (isIdempotent) {
+                req.resume();
+                upstreamReq.end();
+            } else {
+                req.pipe(upstreamReq);
             }
-        );
+        };
 
-        upstreamReq.on('error', (error) => {
-            ctx.error = error?.message || 'upstream_error';
-            console.error('TMDB image proxy error:', error);
-            if (!res.headersSent) setCorsHeaders(res);
-            sendJson(res, 502, { error: 'Bad Gateway', details: error.message });
-        });
-
-        req.pipe(upstreamReq);
+        attempt(1);
     }
 
     async function proxyApi(req, res, url, ctx) {
@@ -334,7 +417,8 @@ function createTmdbProxyHandler(options = {}) {
                 ctx.cache = 'hit';
                 console.log('Cache hit:', redactUrlForLog(requestPath));
                 setCorsHeaders(res);
-                return sendJson(res, 200, cachedData.data);
+                copyUpstreamHeaders(res, cachedData.headers);
+                return sendUpstreamBody(res, 200, cachedData.data);
             }
             cache.delete(cacheKey);
         }
@@ -357,7 +441,7 @@ function createTmdbProxyHandler(options = {}) {
                 axiosConfig.data = req;
             }
 
-            const retryDelayMs = 50;
+            const retryDelayMs = UPSTREAM_RETRY_DELAY_MS;
             const isIdempotent = ['GET', 'HEAD'].includes(req.method);
             const maxAttempts = isIdempotent ? 2 : 1;
 
@@ -410,7 +494,11 @@ function createTmdbProxyHandler(options = {}) {
                 const sizeBytes = Buffer.byteLength(serialized);
                 if (sizeBytes <= maxCacheBodyBytes) {
                     checkCacheSize();
-                    cache.set(cacheKey, { data: response.data, expiry: Date.now() + cacheDurationMs });
+                    cache.set(cacheKey, {
+                        data: response.data,
+                        headers: response.headers,
+                        expiry: Date.now() + cacheDurationMs
+                    });
                     shared.cache_result = 'store';
                     console.log('Cache miss and stored:', redactUrlForLog(requestPath));
                 } else {
@@ -448,7 +536,7 @@ function createTmdbProxyHandler(options = {}) {
 
                 setCorsHeaders(res);
                 copyUpstreamHeaders(res, shared.headers);
-                sendJson(res, shared.status, shared.data);
+                sendUpstreamBody(res, shared.status, shared.data);
                 return;
             }
 
@@ -475,7 +563,7 @@ function createTmdbProxyHandler(options = {}) {
 
             setCorsHeaders(res);
             copyUpstreamHeaders(res, shared.headers);
-            sendJson(res, shared.status, shared.data);
+            sendUpstreamBody(res, shared.status, shared.data);
             return;
         }
 
@@ -506,7 +594,7 @@ function createTmdbProxyHandler(options = {}) {
 
         setCorsHeaders(res);
         copyUpstreamHeaders(res, response.headers);
-        sendJson(res, response.status, response.data);
+        sendUpstreamBody(res, response.status, response.data);
     }
 
     return async (req, res) => {
