@@ -8,6 +8,7 @@ const DEFAULT_CACHE_DURATION_MS = 10 * 60 * 1000;
 const DEFAULT_MAX_CACHE_SIZE = 1000;
 const DEFAULT_MAX_CACHE_BODY_BYTES = 1024 * 1024;
 const UPSTREAM_RETRY_DELAY_MS = 50;
+const RETRYABLE_UPSTREAM_ERROR_CODES = new Set(['ECONNRESET', 'ETIMEDOUT']);
 
 const hopByHopHeaders = new Set([
     'connection',
@@ -106,6 +107,11 @@ async function sleep(ms) {
         const timer = setTimeout(resolve, ms);
         timer.unref?.();
     });
+}
+
+function getRetryableUpstreamErrorCode(error) {
+    const code = error?.code || error?.cause?.code;
+    return RETRYABLE_UPSTREAM_ERROR_CODES.has(code) ? code : undefined;
 }
 
 function formatErrorForLog(error) {
@@ -368,10 +374,10 @@ function createTmdbProxyHandler(options = {}) {
             });
 
             upstreamReq.on('error', (error) => {
-                const code = error?.code || error?.cause?.code;
+                const retryReason = getRetryableUpstreamErrorCode(error);
                 const canRetry =
                     attemptNumber < maxAttempts &&
-                    code === 'ECONNRESET' &&
+                    retryReason &&
                     !clientGone &&
                     !res.headersSent &&
                     !res.writableEnded;
@@ -381,7 +387,7 @@ function createTmdbProxyHandler(options = {}) {
                     return;
                 }
 
-                ctx.upstream_retry_reason = 'ECONNRESET';
+                ctx.upstream_retry_reason = retryReason;
                 ctx.upstream_retry_delay_ms = UPSTREAM_RETRY_DELAY_MS;
                 sleep(UPSTREAM_RETRY_DELAY_MS).then(() => {
                     if (clientGone || res.headersSent || res.writableEnded) return;
@@ -456,10 +462,10 @@ function createTmdbProxyHandler(options = {}) {
                     response = await axios.request(axiosConfig);
                     break;
                 } catch (error) {
-                    const code = error?.code || error?.cause?.code;
-                    const shouldRetry = attempt < maxAttempts && code === 'ECONNRESET';
+                    const retryReason = getRetryableUpstreamErrorCode(error);
+                    const shouldRetry = attempt < maxAttempts && retryReason;
                     if (!shouldRetry) throw error;
-                    upstreamRetryReason = 'ECONNRESET';
+                    upstreamRetryReason = retryReason;
                     upstreamRetryDelayMs = retryDelayMs;
                     ctx.upstream_retry_reason = upstreamRetryReason;
                     ctx.upstream_retry_delay_ms = upstreamRetryDelayMs;

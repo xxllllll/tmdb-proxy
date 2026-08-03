@@ -3,6 +3,7 @@ const http = require('node:http');
 const https = require('node:https');
 const { PassThrough } = require('node:stream');
 const test = require('node:test');
+const axios = require('axios');
 
 const { createTmdbProxyHandler } = require('../src/tmdbProxy');
 
@@ -168,6 +169,35 @@ test('concurrent API cache misses use singleflight by default', { concurrency: f
         }
         if (proxy) await close(proxy);
         if (upstream) await close(upstream);
+    }
+});
+
+test('API GET retries once after ETIMEDOUT', { concurrency: false }, async () => {
+    const originalRequest = axios.request;
+    let attempts = 0;
+    axios.request = async () => {
+        attempts += 1;
+        if (attempts === 1) {
+            const error = new Error('connection timed out');
+            error.code = 'ETIMEDOUT';
+            throw error;
+        }
+        return {
+            status: 200,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+            data: { ok: true }
+        };
+    };
+
+    const proxy = await listen(createProxyServer({ cacheMissSingleflight: false }));
+    try {
+        const response = await request(proxy, '/3/timeout');
+        assert.equal(response.statusCode, 200);
+        assert.deepEqual(JSON.parse(response.body), { ok: true });
+        assert.equal(attempts, 2);
+    } finally {
+        axios.request = originalRequest;
+        await close(proxy);
     }
 });
 
