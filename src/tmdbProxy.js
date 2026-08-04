@@ -1,43 +1,38 @@
-const crypto = require("crypto");
-const https = require("https");
-const axios = require("axios");
+const { logLine } = require("./log");
+const {
+	URL_BASE_FOR_RELATIVE,
+	setCorsHeaders,
+	setCacheHeaders,
+	sendJson,
+	sendUpstreamBody,
+	getRequestId,
+	getHeaderValue,
+	sanitizeUrlSearchParams,
+	redactUrlForLog,
+	buildCacheKey,
+	buildUpstreamHeaders,
+	isImagePath,
+	isCacheableRequest,
+	copyUpstreamHeaders,
+	formatErrorForLog,
+} = require("./httputil");
+const { TtlCache } = require("./cache");
+const {
+	UpstreamClient,
+	UpstreamError,
+	CircuitBreaker,
+	collectBody,
+	decompressBody,
+	parseResponseBody,
+	drainResponse,
+} = require("./upstream");
+const { inc, formatMetrics } = require("./metrics");
 
 const DEFAULT_TMDB_API_BASE_URL = "https://api.themoviedb.org";
 const DEFAULT_TMDB_IMAGE_BASE_URL = "https://image.tmdb.org";
 const DEFAULT_CACHE_DURATION_MS = 10 * 60 * 1000;
 const DEFAULT_MAX_CACHE_SIZE = 1000;
 const DEFAULT_MAX_CACHE_BODY_BYTES = 1024 * 1024;
-const UPSTREAM_RETRY_DELAY_MS = 50;
-const RETRYABLE_UPSTREAM_ERROR_CODES = new Set(["ECONNRESET", "ETIMEDOUT"]);
-// 仅用于把相对路径解析成 URL 对象的 base，不参与任何网络请求
-const URL_BASE_FOR_RELATIVE = "http://localhost";
-
-const hopByHopHeaders = new Set([
-	"connection",
-	"keep-alive",
-	"proxy-authenticate",
-	"proxy-authorization",
-	"te",
-	"trailer",
-	"transfer-encoding",
-	"upgrade",
-]);
-
-const allowedUpstreamHeaderNames = new Set([
-	"accept",
-	"accept-encoding",
-	"accept-language",
-	"authorization",
-	"cache-control",
-	"content-length",
-	"content-type",
-	"if-modified-since",
-	"if-none-match",
-	"if-range",
-	"pragma",
-	"range",
-	"user-agent",
-]);
 
 function toPositiveInteger(value, fallback) {
 	const parsed = Number.parseInt(String(value ?? ""), 10);
@@ -52,233 +47,21 @@ function toRatio(value, fallback) {
 	return parsed;
 }
 
-function setCorsHeaders(res) {
-	res.setHeader("Access-Control-Allow-Origin", "*");
-	res.setHeader(
-		"Access-Control-Allow-Methods",
-		"GET, POST, PUT, PATCH, DELETE, OPTIONS",
-	);
-	res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-}
-
-function sendJson(res, statusCode, body) {
-	res.statusCode = statusCode;
-	res.setHeader("Content-Type", "application/json; charset=utf-8");
-	res.end(JSON.stringify(body));
-}
-
-// 回传上游响应体：axios 只在上游是 JSON 时把 data 解析成对象，
-// 其余情况是 string/Buffer，必须原样写出，并保留 copyUpstreamHeaders 设过的上游 Content-Type。
-function sendUpstreamBody(res, statusCode, data) {
-	res.statusCode = statusCode;
-
-	const hasContentType = Boolean(res.getHeader("Content-Type"));
-
-	if (data === undefined) {
-		res.end();
-		return;
-	}
-
-	if (Buffer.isBuffer(data)) {
-		if (!hasContentType)
-			res.setHeader("Content-Type", "application/octet-stream");
-		res.end(data);
-		return;
-	}
-
-	if (typeof data === "string") {
-		if (!hasContentType)
-			res.setHeader("Content-Type", "text/plain; charset=utf-8");
-		res.end(data);
-		return;
-	}
-
-	if (!hasContentType)
-		res.setHeader("Content-Type", "application/json; charset=utf-8");
-	res.end(JSON.stringify(data));
-}
-
-function localIso(date = new Date()) {
-	const off = -date.getTimezoneOffset(); // 东八区 => +480 分钟
-	const sign = off >= 0 ? "+" : "-";
-	const abs = Math.abs(off);
-	const hh = String(Math.floor(abs / 60)).padStart(2, "0");
-	const mm = String(abs % 60).padStart(2, "0");
-	// 先把 UTC 墙钟时间平移到本地墙钟，再拼接本地 offset
-	const localWall = new Date(date.getTime() + off * 60000)
-		.toISOString()
-		.replace(/Z$/, "");
-	return localWall + sign + hh + ":" + mm;
-}
-
-function logLine(level, event, fields) {
-	const payload = {
-		time: localIso(),
-		level,
-		event,
-		...fields,
-	};
-	const writer = level === "error" ? console.error : console.log;
-	writer(JSON.stringify(payload));
-}
-
-async function sleep(ms) {
-	if (!Number.isFinite(ms) || ms <= 0) return;
-	await new Promise((resolve) => {
-		const timer = setTimeout(resolve, ms);
-		timer.unref?.();
-	});
-}
-
-function getRetryableUpstreamErrorCode(error) {
-	const code = error?.code || error?.cause?.code;
-	return RETRYABLE_UPSTREAM_ERROR_CODES.has(code) ? code : undefined;
-}
-
-function formatErrorForLog(error) {
-	const axiosConfig = error?.config;
-	const axiosUrl =
-		typeof axiosConfig?.url === "string"
-			? redactUrlForLog(axiosConfig.url)
-			: undefined;
-
-	return {
-		error_name: error?.name,
-		error_code: error?.code,
-		error_syscall: error?.syscall,
-		error_message: error?.message,
-		axios_method: axiosConfig?.method,
-		axios_url: axiosUrl,
-	};
-}
-
-function getHeaderValue(headers, name) {
-	const value = headers?.[name];
-	if (Array.isArray(value)) return value[0];
-	return value;
-}
-
-function getRequestId(req) {
-	const fromHeader = getHeaderValue(req.headers, "x-request-id");
-	if (typeof fromHeader === "string" && fromHeader.trim())
-		return fromHeader.trim();
-	return crypto.randomUUID();
-}
-
-function sanitizeApiKeyValue(value) {
-	if (typeof value !== "string") return value;
-	return value.replace(/\p{Cf}/gu, "").replace(/\s+/gu, "");
-}
-
-function sanitizeUrlSearchParams(url) {
-	const apiKeyValues = url.searchParams.getAll("api_key");
-	if (apiKeyValues.length === 0) return { api_key_sanitized: false };
-
-	const sanitizedValues = apiKeyValues.map(sanitizeApiKeyValue);
-	const changed = sanitizedValues.some(
-		(next, index) => next !== apiKeyValues[index],
-	);
-	if (!changed) return { api_key_sanitized: false };
-
-	url.searchParams.delete("api_key");
-	for (const value of sanitizedValues) {
-		url.searchParams.append("api_key", value);
-	}
-
-	return { api_key_sanitized: true };
-}
-
-function redactUrlForLog(rawUrl) {
-	try {
-		const url = new URL(rawUrl, URL_BASE_FOR_RELATIVE);
-		if (url.searchParams.has("api_key")) {
-			url.searchParams.set("api_key", "REDACTED");
-		}
-		return url.pathname + (url.search || "");
-	} catch {
-		return rawUrl;
-	}
-}
-
-function hashHeader(value) {
-	return crypto
-		.createHash("sha256")
-		.update(String(value))
-		.digest("hex")
-		.slice(0, 16);
-}
-
-function buildCacheKey(url, headers) {
-	const auth = headers?.authorization;
-	const acceptLanguage = headers?.["accept-language"];
-
-	const parts = [url.pathname + url.search];
-	if (auth) {
-		parts.push(`auth=${hashHeader(auth)}`);
-	}
-	if (acceptLanguage) {
-		parts.push(`lang=${acceptLanguage}`);
-	}
-
-	return parts.join("|");
-}
-
-function buildUpstreamHeaders(req, targetHost, options = {}) {
-	const forwardAllHeaders = options.forwardAllHeaders === true;
-	const kind = options.kind === "image" ? "image" : "api";
-	const upstreamHeaders = {};
-	for (const [headerName, headerValue] of Object.entries(req.headers || {})) {
-		const lower = headerName.toLowerCase();
-		if (hopByHopHeaders.has(lower)) continue;
-		if (lower === "host") continue;
-		if (!forwardAllHeaders && !allowedUpstreamHeaderNames.has(lower)) continue;
-		if (headerValue === undefined) continue;
-		upstreamHeaders[headerName] = headerValue;
-	}
-
-	upstreamHeaders.host = targetHost;
-	if (!upstreamHeaders["user-agent"]) {
-		upstreamHeaders["user-agent"] = "tmdb-proxy/1.0";
-	}
-	if (kind === "api" && !upstreamHeaders.accept) {
-		upstreamHeaders.accept = "application/json";
-	}
-	return upstreamHeaders;
-}
-
-function isImagePath(pathname) {
-	return pathname.startsWith("/t/p/");
-}
-
-function isCacheableRequest(req, url) {
-	if (req.method !== "GET") return false;
-	if (isImagePath(url.pathname)) return false;
-	return true;
-}
-
-function copyUpstreamHeaders(res, upstreamHeaders, options = {}) {
-	const includeContentLength = options.includeContentLength === true;
-	const includeContentEncoding = options.includeContentEncoding === true;
-
-	for (const [headerName, headerValue] of Object.entries(
-		upstreamHeaders || {},
-	)) {
-		if (headerValue === undefined) continue;
-		const lower = headerName.toLowerCase();
-		if (hopByHopHeaders.has(lower)) continue;
-		if (lower.startsWith("access-control-")) continue;
-		if (!includeContentLength && lower === "content-length") continue;
-		if (!includeContentEncoding && lower === "content-encoding") continue;
-		res.setHeader(headerName, headerValue);
-	}
-}
-
 function parseBaseUrl(value, name) {
 	try {
 		return new URL(value);
 	} catch (error) {
 		throw new Error(`Invalid ${name}: ${value}`, { cause: error });
 	}
+}
+
+function hitRatio() {
+	const { snapshot } = require("./metrics");
+	const counts = snapshot();
+	const hits = counts.cache_hit_total + counts.cache_stale_total;
+	const total = hits + counts.cache_miss_total;
+	if (total === 0) return 0;
+	return Number((hits / total).toFixed(4));
 }
 
 function createTmdbProxyHandler(options = {}) {
@@ -308,9 +91,27 @@ function createTmdbProxyHandler(options = {}) {
 			? options.upstreamKeepAlive
 			: process.env.UPSTREAM_KEEP_ALIVE === "true";
 
-	const upstreamHttpsAgent = upstreamKeepAlive
-		? new https.Agent({ keepAlive: true })
-		: undefined;
+	const upstreamConnectTimeoutMs =
+		options.connectTimeoutMs ??
+		toPositiveInteger(process.env.UPSTREAM_CONNECT_TIMEOUT_MS, 5000);
+	const upstreamInactivityTimeoutMs =
+		options.inactivityTimeoutMs ??
+		toPositiveInteger(process.env.UPSTREAM_INACTIVITY_TIMEOUT_MS, 10000);
+	const upstreamMaxRetries =
+		options.upstreamMaxRetries ??
+		toPositiveInteger(process.env.UPSTREAM_MAX_RETRIES, 1);
+	const upstreamRetryDelayMs =
+		options.retryDelayMs ??
+		toPositiveInteger(process.env.UPSTREAM_RETRY_DELAY_MS, 50);
+	const upstreamBreakerThreshold =
+		options.circuitBreakerThreshold ??
+		toPositiveInteger(process.env.UPSTREAM_CIRCUIT_BREAKER_THRESHOLD, 5);
+	const upstreamBreakerResetMs =
+		options.circuitBreakerResetMs ??
+		toPositiveInteger(process.env.UPSTREAM_CIRCUIT_BREAKER_RESET_MS, 30000);
+	const upstreamMaxBodyBytes =
+		options.upstreamMaxBodyBytes ??
+		toPositiveInteger(process.env.UPSTREAM_MAX_BODY_BYTES, 16 * 1024 * 1024);
 
 	const cacheDurationMs = toPositiveInteger(
 		process.env.CACHE_DURATION_MS,
@@ -324,8 +125,18 @@ function createTmdbProxyHandler(options = {}) {
 		process.env.MAX_CACHE_BODY_BYTES,
 		DEFAULT_MAX_CACHE_BODY_BYTES,
 	);
+	const maxCacheBytes =
+		options.maxCacheBytes ??
+		toPositiveInteger(process.env.CACHE_MAX_BYTES, 128 * 1024 * 1024);
+	const cacheStaleTtlMs =
+		options.cacheStaleTtlMs ??
+		toPositiveInteger(process.env.CACHE_STALE_TTL_MS, cacheDurationMs);
 
-	const cache = new Map();
+	const cache = new TtlCache({
+		maxEntries: maxCacheSize,
+		maxBytes: maxCacheBytes,
+		staleTtlMs: cacheStaleTtlMs,
+	});
 	const inflight = new Map();
 
 	const cacheMissSingleflight =
@@ -335,15 +146,53 @@ function createTmdbProxyHandler(options = {}) {
 
 	const accessLogSampleRate = toRatio(process.env.ACCESS_LOG_SAMPLE_RATE, 1);
 
+	const apiClient = new UpstreamClient({
+		protocol: tmdbApiUpstreamUrl.protocol,
+		hostname: tmdbApiUpstreamUrl.hostname,
+		port: tmdbApiUpstreamUrl.port || undefined,
+		keepAlive: upstreamKeepAlive,
+		connectTimeoutMs: upstreamConnectTimeoutMs,
+		inactivityTimeoutMs: upstreamInactivityTimeoutMs,
+		maxRetries: upstreamMaxRetries,
+		retryDelayMs: upstreamRetryDelayMs,
+		breaker: new CircuitBreaker({
+			failureThreshold: upstreamBreakerThreshold,
+			resetMs: upstreamBreakerResetMs,
+		}),
+	});
+	const imageClient = new UpstreamClient({
+		protocol: tmdbImageUpstreamUrl.protocol,
+		hostname: tmdbImageUpstreamUrl.hostname,
+		port: tmdbImageUpstreamUrl.port || undefined,
+		keepAlive: upstreamKeepAlive,
+		connectTimeoutMs: upstreamConnectTimeoutMs,
+		inactivityTimeoutMs: upstreamInactivityTimeoutMs,
+		maxRetries: upstreamMaxRetries,
+		retryDelayMs: upstreamRetryDelayMs,
+		breaker: new CircuitBreaker({
+			failureThreshold: upstreamBreakerThreshold,
+			resetMs: upstreamBreakerResetMs,
+		}),
+	});
+
 	try {
 		logLine("info", "config", {
 			tmdb_api_origin: new URL(tmdbApiBaseUrl).origin,
 			tmdb_image_origin: new URL(tmdbImageBaseUrl).origin,
 			upstream_forward_all_headers: forwardAllHeaders,
 			upstream_keep_alive: upstreamKeepAlive,
+			upstream_connect_timeout_ms: upstreamConnectTimeoutMs,
+			upstream_inactivity_timeout_ms: upstreamInactivityTimeoutMs,
+			upstream_max_retries: upstreamMaxRetries,
+			upstream_retry_delay_ms: upstreamRetryDelayMs,
+			upstream_circuit_breaker_threshold: upstreamBreakerThreshold,
+			upstream_circuit_breaker_reset_ms: upstreamBreakerResetMs,
+			upstream_max_body_bytes: upstreamMaxBodyBytes,
 			cache_miss_singleflight: cacheMissSingleflight,
 			access_log_sample_rate: accessLogSampleRate,
 			cache_duration_ms: cacheDurationMs,
+			cache_max_bytes: maxCacheBytes,
+			cache_stale_ttl_ms: cacheStaleTtlMs,
 			max_cache_size: maxCacheSize,
 			max_cache_body_bytes: maxCacheBodyBytes,
 		});
@@ -351,53 +200,15 @@ function createTmdbProxyHandler(options = {}) {
 		// ignore config log failures
 	}
 
-	function cleanExpiredCache() {
-		const now = Date.now();
-		for (const [key, value] of cache.entries()) {
-			if (now > value.expiry) {
-				cache.delete(key);
-			}
-		}
-	}
-
-	function checkCacheSize() {
-		if (cache.size <= maxCacheSize) return;
-
-		const entries = Array.from(cache.entries());
-		entries.sort((a, b) => a[1].expiry - b[1].expiry);
-
-		const deleteCount = cache.size - maxCacheSize;
-		entries.slice(0, deleteCount).forEach(([key]) => cache.delete(key));
-
-		logLine("info", "cache.cleanup", { deleted: deleteCount });
-	}
-
-	const interval = setInterval(cleanExpiredCache, cacheDurationMs);
-	interval.unref?.();
+	const cleanupInterval = setInterval(() => {
+		cache.cleanup();
+	}, cacheDurationMs);
+	cleanupInterval.unref?.();
 
 	function proxyImage(req, res, url, ctx) {
-		const upstreamUrl = tmdbImageUpstreamUrl;
-		ctx.proxy = "image";
-		ctx.upstream_host = upstreamUrl.hostname;
-
-		const upstreamRequestOptions = {
-			protocol: upstreamUrl.protocol,
-			hostname: upstreamUrl.hostname,
-			port: upstreamUrl.port || 443,
-			method: req.method,
-			path: url.pathname + url.search,
-			headers: buildUpstreamHeaders(req, upstreamUrl.hostname, {
-				forwardAllHeaders,
-				kind: "image",
-			}),
-		};
-		if (upstreamHttpsAgent) {
-			upstreamRequestOptions.agent = upstreamHttpsAgent;
-		}
-
-		// GET/HEAD 没有请求体，可以安全重试；其余方法要把 req 透传给上游，只能发一次。
 		const isIdempotent = ["GET", "HEAD"].includes(req.method);
-		const maxAttempts = isIdempotent ? 2 : 1;
+		ctx.proxy = "image";
+		ctx.upstream_host = imageClient.hostname;
 
 		let clientGone = false;
 		res.on("close", () => {
@@ -427,160 +238,176 @@ function createTmdbProxyHandler(options = {}) {
 			});
 		};
 
-		const attempt = (attemptNumber) => {
-			ctx.upstream_attempts = attemptNumber;
-
-			const upstreamReq = https.request(
-				upstreamRequestOptions,
-				(upstreamRes) => {
-					ctx.upstream_status = upstreamRes.statusCode || 502;
-					res.statusCode = upstreamRes.statusCode || 502;
-					copyUpstreamHeaders(res, upstreamRes.headers, {
-						includeContentLength: true,
-						includeContentEncoding: true,
-					});
-					setCorsHeaders(res);
-					// pipe 不会转发上游的错误，中途断流必须显式处理，否则响应永远不结束。
-					upstreamRes.on("error", failGateway);
-					upstreamRes.pipe(res);
-				},
-			);
-
-			upstreamReq.on("error", (error) => {
-				const retryReason = getRetryableUpstreamErrorCode(error);
-				const canRetry =
-					attemptNumber < maxAttempts &&
-					retryReason &&
-					!clientGone &&
-					!res.headersSent &&
-					!res.writableEnded;
-
-				if (!canRetry) {
-					failGateway(error);
+		imageClient.request({
+			method: req.method,
+			path: url.pathname + url.search,
+			headers: buildUpstreamHeaders(req, imageClient.hostname, {
+				forwardAllHeaders,
+				kind: "image",
+			}),
+			bodyStream: isIdempotent ? undefined : req,
+			idempotent: isIdempotent,
+			shouldRetry: () => !clientGone && !res.headersSent && !res.writableEnded,
+			onResponse: ({ response, attempt, retryReason, retryDelayMs }) => {
+				// 在响应回调内同步执行，确保 error 监听先于任何流中断挂载
+				if (clientGone || res.writableEnded || res.destroyed) {
+					drainResponse(response);
 					return;
 				}
-
-				ctx.upstream_retry_reason = retryReason;
-				ctx.upstream_retry_delay_ms = UPSTREAM_RETRY_DELAY_MS;
-				sleep(UPSTREAM_RETRY_DELAY_MS).then(() => {
-					if (clientGone || res.headersSent || res.writableEnded) return;
-					attempt(attemptNumber + 1);
+				ctx.upstream_attempts = attempt;
+				if (retryReason) ctx.upstream_retry_reason = retryReason;
+				if (retryDelayMs) ctx.upstream_retry_delay_ms = retryDelayMs;
+				ctx.upstream_status = response.statusCode || 502;
+				res.statusCode = response.statusCode || 502;
+				copyUpstreamHeaders(res, response.headers, {
+					includeContentLength: true,
+					includeContentEncoding: true,
 				});
-			});
-
-			if (isIdempotent) {
-				req.resume();
-				upstreamReq.end();
-			} else {
-				req.pipe(upstreamReq);
-			}
-		};
-
-		attempt(1);
+				setCorsHeaders(res);
+				// pipe 不会转发上游的错误，中途断流必须显式处理，否则响应永远不结束。
+				response.on("error", failGateway);
+				response.pipe(res);
+			},
+			onError: (error) => {
+				failGateway(error);
+			},
+		});
 	}
 
 	async function proxyApi(req, res, url, ctx) {
-		const upstreamUrl = tmdbApiUpstreamUrl;
 		const requestPath = url.pathname + url.search;
 		ctx.proxy = "api";
-		ctx.upstream_host = upstreamUrl.hostname;
+		ctx.upstream_host = apiClient.hostname;
 
 		const cacheKey = buildCacheKey(url, req.headers);
 
 		const cacheable = isCacheableRequest(req, url);
 		ctx.cache = cacheable ? "miss" : "bypass";
 
-		if (cacheable && cache.has(cacheKey)) {
-			const cachedData = cache.get(cacheKey);
-			if (Date.now() < cachedData.expiry) {
-				ctx.cache = "hit";
-				logLine("info", "cache.hit", { path: redactUrlForLog(requestPath) });
-				setCorsHeaders(res);
-				copyUpstreamHeaders(res, cachedData.headers);
-				return sendUpstreamBody(res, 200, cachedData.data);
-			}
-			cache.delete(cacheKey);
+		const cachedData = cacheable ? cache.get(cacheKey) : undefined;
+		if (cachedData) {
+			ctx.cache = "hit";
+			inc("cache_hit_total");
+			logLine("info", "cache.hit", { path: redactUrlForLog(requestPath) });
+			setCacheHeaders(res, cacheDurationMs, cachedData, "HIT");
+			setCorsHeaders(res);
+			copyUpstreamHeaders(res, cachedData.headers);
+			return sendUpstreamBody(res, 200, cachedData.data);
 		}
 
 		const fetchFromUpstream = async () => {
-			const upstreamHeaders = buildUpstreamHeaders(req, upstreamUrl.hostname, {
+			const upstreamHeaders = buildUpstreamHeaders(req, apiClient.hostname, {
 				forwardAllHeaders,
 				kind: "api",
 			});
-
 			const upstreamStart = Date.now();
-			const axiosConfig = {
-				method: req.method,
-				url: `${upstreamUrl.origin}${requestPath}`,
-				headers: upstreamHeaders,
-				validateStatus: () => true,
-			};
-			if (upstreamHttpsAgent) {
-				axiosConfig.httpsAgent = upstreamHttpsAgent;
-			}
-
-			if (!["GET", "HEAD"].includes(req.method)) {
-				axiosConfig.data = req;
-			}
-
-			const retryDelayMs = UPSTREAM_RETRY_DELAY_MS;
 			const isIdempotent = ["GET", "HEAD"].includes(req.method);
-			const maxAttempts = isIdempotent ? 2 : 1;
 
-			let response;
-			let upstreamAttempts = 0;
-			let upstreamRetryReason;
-			let upstreamRetryDelayMs;
-			for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-				upstreamAttempts = attempt;
-				ctx.upstream_attempts = attempt;
+			const consume = async (response) => {
+				const status = response.statusCode || 502;
+				const upstreamContentType = getHeaderValue(
+					response.headers,
+					"content-type",
+				);
+
+				let buffer;
 				try {
-					response = await axios.request(axiosConfig);
-					break;
+					buffer = await collectBody(response, upstreamMaxBodyBytes);
 				} catch (error) {
-					const retryReason = getRetryableUpstreamErrorCode(error);
-					const shouldRetry = attempt < maxAttempts && retryReason;
-					if (!shouldRetry) throw error;
-					upstreamRetryReason = retryReason;
-					upstreamRetryDelayMs = retryDelayMs;
-					ctx.upstream_retry_reason = upstreamRetryReason;
-					ctx.upstream_retry_delay_ms = upstreamRetryDelayMs;
-					await sleep(retryDelayMs);
+					throw new UpstreamError(error.message, {
+						code: error.code,
+						syscall: error.syscall,
+						retryable: error.retryable,
+					});
 				}
+
+				const contentEncoding = getHeaderValue(
+					response.headers,
+					"content-encoding",
+				);
+				if (contentEncoding) {
+					try {
+						buffer = decompressBody(buffer, contentEncoding);
+						// 解压后移除 content-encoding（与 axios 行为一致），下游与缓存都收到解压后的数据
+						delete response.headers["content-encoding"];
+					} catch (error) {
+						throw new UpstreamError(
+							`failed to decompress upstream response: ${error?.message}`,
+							{ code: "DECOMPRESS_FAILED", retryable: false },
+						);
+					}
+				}
+
+				// HEAD 无响应体，跳过解析（否则空 buffer 会被当成非法 JSON）
+				const data =
+					buffer.length === 0
+						? ""
+						: parseResponseBody(buffer, upstreamContentType);
+
+				return {
+					status,
+					headers: response.headers,
+					data,
+					upstream_content_type: upstreamContentType,
+				};
+			};
+
+			let result;
+			try {
+				result = await apiClient.request({
+					method: req.method,
+					path: requestPath,
+					headers: upstreamHeaders,
+					bodyStream: isIdempotent ? undefined : req,
+					idempotent: isIdempotent,
+					consume,
+				});
+			} catch (error) {
+				ctx.upstream_attempts = error.attempts;
+				ctx.upstream_retry_reason = error.retryReason;
+				ctx.upstream_retry_delay_ms = error.retryDelayMs;
+				throw error;
 			}
+
+			const {
+				status,
+				headers,
+				data,
+				upstream_content_type: upstreamContentType,
+			} = result;
 
 			const shared = {
-				status: response.status,
-				headers: response.headers,
-				data: response.data,
+				status,
+				headers,
+				data,
 				upstream_duration_ms: Date.now() - upstreamStart,
-				upstream_attempts: upstreamAttempts,
-				upstream_retry_reason: upstreamRetryReason,
-				upstream_retry_delay_ms: upstreamRetryDelayMs,
-				upstream_content_type: response.headers?.["content-type"],
+				upstream_attempts: result.attempt,
+				upstream_retry_reason: result.retryReason,
+				upstream_retry_delay_ms: result.retryDelayMs,
+				upstream_content_type: upstreamContentType,
 				cache_result: cacheable ? "skip_status" : "bypass",
 			};
 
-			if (response.status >= 400) {
-				if (response.data && typeof response.data === "object") {
-					if (typeof response.data.status_code === "number")
-						shared.tmdb_status_code = response.data.status_code;
-					if (typeof response.data.status_message === "string")
-						shared.tmdb_status_message = response.data.status_message;
-				} else if (typeof response.data === "string") {
-					shared.tmdb_status_message = response.data.slice(0, 200);
+			if (status >= 400) {
+				if (data && typeof data === "object") {
+					if (typeof data.status_code === "number")
+						shared.tmdb_status_code = data.status_code;
+					if (typeof data.status_message === "string")
+						shared.tmdb_status_message = data.status_message;
+				} else if (typeof data === "string" && data) {
+					shared.tmdb_status_message = data.slice(0, 200);
 				}
 			}
 
-			if (response.status === 200 && cacheable) {
-				const serialized = JSON.stringify(response.data);
+			if (status === 200 && cacheable) {
+				const serialized = JSON.stringify(data);
 				const sizeBytes = Buffer.byteLength(serialized);
 				if (sizeBytes <= maxCacheBodyBytes) {
-					checkCacheSize();
 					cache.set(cacheKey, {
-						data: response.data,
-						headers: response.headers,
+						data,
+						headers,
 						expiry: Date.now() + cacheDurationMs,
+						sizeBytes,
 					});
 					shared.cache_result = "store";
 					logLine("info", "cache.store", {
@@ -598,6 +425,36 @@ function createTmdbProxyHandler(options = {}) {
 			return shared;
 		};
 
+		// stale-while-revalidate：过期但仍在 stale 窗口内 → 立即回旧数据 + 后台单飞刷新。
+		// 刷新失败静默（继续用 stale），不阻塞也不报错。
+		const staleData = cacheable ? cache.getStale(cacheKey) : undefined;
+		if (staleData) {
+			ctx.cache = "stale";
+			inc("cache_stale_total");
+			if (!inflight.has(cacheKey)) {
+				const promise = (async () => {
+					try {
+						return await fetchFromUpstream();
+					} finally {
+						inflight.delete(cacheKey);
+					}
+				})();
+				inflight.set(cacheKey, promise);
+				promise.catch(() => {});
+			}
+			logLine("info", "cache.stale", {
+				path: redactUrlForLog(requestPath),
+			});
+			setCacheHeaders(res, cacheDurationMs, staleData, "STALE");
+			setCorsHeaders(res);
+			copyUpstreamHeaders(res, staleData.headers);
+			return sendUpstreamBody(res, 200, staleData.data);
+		}
+
+		if (cacheable) {
+			inc("cache_miss_total");
+		}
+
 		if (cacheable && cacheMissSingleflight) {
 			const existing = inflight.get(cacheKey);
 			if (existing) {
@@ -608,6 +465,7 @@ function createTmdbProxyHandler(options = {}) {
 
 				ctx.upstream_status = shared.status;
 				ctx.upstream_duration_ms = shared.upstream_duration_ms;
+
 				if (typeof shared.upstream_attempts === "number")
 					ctx.upstream_attempts = shared.upstream_attempts;
 				if (typeof shared.upstream_retry_reason === "string")
@@ -702,6 +560,8 @@ function createTmdbProxyHandler(options = {}) {
 	return async (req, res) => {
 		setCorsHeaders(res);
 
+		inc("requests_total");
+
 		const startTime = Date.now();
 		const requestId = getRequestId(req);
 
@@ -765,6 +625,57 @@ function createTmdbProxyHandler(options = {}) {
 			return;
 		}
 
+		if (url.pathname === "/metrics") {
+			ctx.proxy = "metrics";
+			res.statusCode = 200;
+			res.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+			res.end(
+				formatMetrics({
+					cache_entries: cache.size,
+					cache_bytes: cache.totalBytes,
+					cache_hit_ratio: hitRatio(),
+					memory_rss_bytes: process.memoryUsage().rss,
+					circuit_api_state: apiClient.breaker?.stateName ?? "closed",
+					circuit_image_state: imageClient.breaker?.stateName ?? "closed",
+				}),
+			);
+			return;
+		}
+
+		if (url.pathname === "/healthz") {
+			ctx.proxy = "healthz";
+			try {
+				// 真实探测 API 上游连通性：任意状态码都视为连通，只验证网络可达
+				await apiClient.request({
+					method: "GET",
+					path: "/3/configuration",
+					headers: {
+						host: apiClient.hostname,
+						accept: "application/json",
+						"user-agent": "tmdb-proxy/1.0",
+					},
+					idempotent: true,
+					consume: async (response) => {
+						drainResponse(response);
+						return { status: response.statusCode || 0 };
+					},
+				});
+				res.statusCode = 200;
+				res.setHeader("Content-Type", "application/json; charset=utf-8");
+				res.end(JSON.stringify({ status: "ok", upstream: apiClient.hostname }));
+			} catch (error) {
+				res.statusCode = 503;
+				res.setHeader("Content-Type", "application/json; charset=utf-8");
+				res.end(
+					JSON.stringify({
+						status: "unhealthy",
+						error: error.code || error.message,
+					}),
+				);
+			}
+			return;
+		}
+
 		try {
 			if (isImagePath(url.pathname)) {
 				proxyImage(req, res, url, ctx);
@@ -778,7 +689,7 @@ function createTmdbProxyHandler(options = {}) {
 				...ctx,
 				...formatErrorForLog(error),
 			});
-			const status = error.response?.status || 500;
+			const status = error.status || 500;
 			sendJson(res, status, {
 				error: error.message,
 				details: error.response?.data,
