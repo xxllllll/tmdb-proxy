@@ -681,3 +681,52 @@ test("/healthz probes the API upstream and reports ok", {
 		await close(upstream);
 	}
 });
+
+test('404 responses are negatively cached with a short TTL', { concurrency: false }, async () => {
+    let upstreamHits = 0;
+    const upstream = await listen(
+        http.createServer((req, res) => {
+            upstreamHits += 1;
+            if (req.url.startsWith('/3/unauthorized')) {
+                res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end('{"status_code":7,"status_message":"Invalid API key"}');
+                return;
+            }
+            res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end('{"status_code":34,"status_message":"The resource you requested could not be found."}');
+        })
+    );
+    const upstreamAddress = upstream.address();
+    const proxy = await listen(
+        createProxyServer({
+            tmdbApiBaseUrl: `http://127.0.0.1:${upstreamAddress.port}`,
+            negativeCacheTtlMs: 300
+        })
+    );
+
+    try {
+        // 第一次 404：回源并负缓存
+        const first = await request(proxy, '/3/tv/999/season/3/episode/0');
+        assert.equal(first.statusCode, 404);
+        assert.equal(JSON.parse(first.body).status_code, 34);
+        assert.equal(upstreamHits, 1);
+
+        // TTL 内第二次 404：命中负缓存，不再回源
+        const cached = await request(proxy, '/3/tv/999/season/3/episode/0');
+        assert.equal(cached.statusCode, 404);
+        assert.equal(cached.headers['x-cache'], 'HIT');
+        assert.equal(JSON.parse(cached.body).status_code, 34);
+        assert.equal(upstreamHits, 1);
+
+        // 非 404 的 4xx 不缓存：401 每次回源
+        const unauth1 = await request(proxy, '/3/unauthorized');
+        const unauth2 = await request(proxy, '/3/unauthorized');
+        assert.equal(unauth1.statusCode, 401);
+        assert.equal(unauth2.statusCode, 401);
+        assert.equal(unauth1.headers['x-cache'], undefined);
+        assert.equal(upstreamHits, 3);
+    } finally {
+        await close(proxy);
+        await close(upstream);
+    }
+});

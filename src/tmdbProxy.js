@@ -131,6 +131,10 @@ function createTmdbProxyHandler(options = {}) {
 	const cacheStaleTtlMs =
 		options.cacheStaleTtlMs ??
 		toPositiveInteger(process.env.CACHE_STALE_TTL_MS, cacheDurationMs);
+	// 负缓存：404 用独立短 TTL（0 关闭），避免客户端反复回源打不存在的资源
+	const negativeCacheTtlMs =
+		options.negativeCacheTtlMs ??
+		toPositiveInteger(process.env.NEGATIVE_CACHE_TTL_MS, 300000);
 
 	const cache = new TtlCache({
 		maxEntries: maxCacheSize,
@@ -193,6 +197,7 @@ function createTmdbProxyHandler(options = {}) {
 			cache_duration_ms: cacheDurationMs,
 			cache_max_bytes: maxCacheBytes,
 			cache_stale_ttl_ms: cacheStaleTtlMs,
+			negative_cache_ttl_ms: negativeCacheTtlMs,
 			max_cache_size: maxCacheSize,
 			max_cache_body_bytes: maxCacheBodyBytes,
 		});
@@ -288,11 +293,14 @@ function createTmdbProxyHandler(options = {}) {
 		if (cachedData) {
 			ctx.cache = "hit";
 			inc("cache_hit_total");
-			logLine("info", "cache.hit", { path: redactUrlForLog(requestPath) });
-			setCacheHeaders(res, cacheDurationMs, cachedData, "HIT");
+			logLine("info", "cache.hit", {
+				path: redactUrlForLog(requestPath),
+				status: cachedData.status || 200,
+			});
+			setCacheHeaders(res, cachedData, "HIT");
 			setCorsHeaders(res);
 			copyUpstreamHeaders(res, cachedData.headers);
-			return sendUpstreamBody(res, 200, cachedData.data);
+			return sendUpstreamBody(res, cachedData.status || 200, cachedData.data);
 		}
 
 		const fetchFromUpstream = async () => {
@@ -399,19 +407,26 @@ function createTmdbProxyHandler(options = {}) {
 				}
 			}
 
-			if (status === 200 && cacheable) {
+			// 负缓存：404 短 TTL 入库，其余非 200 状态不缓存（skip_status）
+			const isNegative = status === 404 && negativeCacheTtlMs > 0;
+			if (cacheable && (status === 200 || isNegative)) {
 				const serialized = JSON.stringify(data);
 				const sizeBytes = Buffer.byteLength(serialized);
 				if (sizeBytes <= maxCacheBodyBytes) {
 					cache.set(cacheKey, {
 						data,
 						headers,
-						expiry: Date.now() + cacheDurationMs,
+						status,
+						expiry:
+							Date.now() +
+							(isNegative ? negativeCacheTtlMs : cacheDurationMs),
 						sizeBytes,
 					});
-					shared.cache_result = "store";
+					shared.cache_result = isNegative ? "store_negative" : "store";
+					if (isNegative) inc("cache_negative_total");
 					logLine("info", "cache.store", {
 						path: redactUrlForLog(requestPath),
+						status,
 					});
 				} else {
 					shared.cache_result = "skip_size";
@@ -445,10 +460,10 @@ function createTmdbProxyHandler(options = {}) {
 			logLine("info", "cache.stale", {
 				path: redactUrlForLog(requestPath),
 			});
-			setCacheHeaders(res, cacheDurationMs, staleData, "STALE");
+			setCacheHeaders(res, staleData, "STALE");
 			setCorsHeaders(res);
 			copyUpstreamHeaders(res, staleData.headers);
-			return sendUpstreamBody(res, 200, staleData.data);
+			return sendUpstreamBody(res, staleData.status || 200, staleData.data);
 		}
 
 		if (cacheable) {
@@ -478,7 +493,10 @@ function createTmdbProxyHandler(options = {}) {
 				if (typeof shared.tmdb_status_message === "string")
 					ctx.tmdb_status_message = shared.tmdb_status_message;
 
-				if (shared.cache_result === "store") {
+				if (
+					shared.cache_result === "store" ||
+					shared.cache_result === "store_negative"
+				) {
 					ctx.cache = "singleflight";
 				} else {
 					ctx.cache = shared.cache_result;

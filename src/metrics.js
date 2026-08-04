@@ -5,6 +5,7 @@ const counters = {
 	cache_hit_total: 0,
 	cache_stale_total: 0,
 	cache_miss_total: 0,
+	cache_negative_total: 0,
 	upstream_requests_total: 0,
 	upstream_retries_total: 0,
 	upstream_errors_total: 0,

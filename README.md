@@ -58,6 +58,7 @@ curl -sS 'http://localhost:3000/metrics'
 + 缓存是进程内 `TtlCache`，多副本之间不共享；多副本部署会降低命中率（如需跨副本共享需引入外部缓存）。
 + 缓存有双重预算：条目数（`MAX_CACHE_SIZE`）+ 总字节数（`CACHE_MAX_BYTES`），超预算时按最早过期优先淘汰；单条超 `MAX_CACHE_BODY_BYTES` 不缓存。
 + 过期条目会保留一个 `CACHE_STALE_TTL_MS` 窗口用于 stale-while-revalidate：过期后先回旧数据（响应带 `Warning: 110`），同时后台单飞刷新，刷新失败继续用旧值。
++ 404 响应会以 `NEGATIVE_CACHE_TTL_MS`（默认 5 分钟）负缓存：客户端反复请求不存在的资源（如 `episode/0`）不再每次回源；命中时原样返回 404 和 TMDB 错误体。其余非 200 状态（401/403/5xx 等）不缓存。
 + 上游故障保护：建连/无活动超时、幂等请求重试（网络错误 + 429 Retry-After 退避 + 5xx）、断路器（连续失败阈值后快速失败并半开探测）。
 
 ### 示例
@@ -92,6 +93,7 @@ curl -I 'http://localhost:3000/t/p/original/xxxx.jpg'
 + `UPSTREAM_MAX_BODY_BYTES`：API 响应体上限，超限返回 502（默认 16777216，防内存打爆）
 + `CACHE_DURATION_MS`：API GET 缓存 TTL（默认 600000）
 + `CACHE_STALE_TTL_MS`：过期条目保留为 stale 的窗口（默认等于 `CACHE_DURATION_MS`，0 关闭 SWRE）
++ `NEGATIVE_CACHE_TTL_MS`：404 负缓存 TTL（默认 300000；0 关闭，即 404 每次都回源）
 + `CACHE_MAX_BYTES`：缓存总字节预算（默认 134217728，超预算按最早过期优先淘汰）
 + `CACHE_MISS_SINGLEFLIGHT`：是否合并同一 cacheKey 的并发 cache miss（默认 `true`）
 + `MAX_CACHE_SIZE`：最大缓存条目数（默认 1000）

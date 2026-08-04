@@ -41,8 +41,8 @@ function setCorsHeaders(res) {
 	res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
 }
 
-// 缓存响应头：命中输出 Cache-Control/Age，stale 输出 max-age=0 + Warning，让下游接力缓存。
-function setCacheHeaders(res, ttlMs, entry, xCache) {
+// 缓存响应头：命中输出 Cache-Control(按条目剩余 TTL)/Age，stale 输出 max-age=0 + Warning，让下游接力缓存。
+function setCacheHeaders(res, entry, xCache) {
 	const age = Math.max(0, Math.floor((Date.now() - entry.storedAt) / 1000));
 	res.setHeader("Age", String(age));
 	res.setHeader("X-Cache", xCache);
@@ -51,7 +51,11 @@ function setCacheHeaders(res, ttlMs, entry, xCache) {
 		res.setHeader("Warning", '110 - "Response is stale"');
 		return;
 	}
-	res.setHeader("Cache-Control", `public, max-age=${Math.floor(ttlMs / 1000)}`);
+	const remainingMs = Math.max(0, entry.expiry - Date.now());
+	res.setHeader(
+		"Cache-Control",
+		`public, max-age=${Math.floor(remainingMs / 1000)}`,
+	);
 }
 
 function sendJson(res, statusCode, body) {
