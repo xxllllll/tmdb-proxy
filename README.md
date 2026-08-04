@@ -1,4 +1,4 @@
-## tmdb-proxy
+# tmdb-proxy
 
 这是一个利用Vercel代理tmdb接口的仓库。
 
@@ -120,6 +120,8 @@ docker pull ghcr.io/<owner>/<repo>:latest
 
 [本项目 CDN 加速及安全防护由 Tencent EdgeOne 赞助](https://edgeone.ai/zh?from=github)
 
+<!-- markdownlint-disable MD033 -->
 <a href="https://edgeone.ai/zh?from=github">
   <img src="https://edgeone.ai/media/34fe3a45-492d-4ea4-ae5d-ea1087ca7b4b.png" width="400" alt="Tencent EdgeOne">
 </a>
+<!-- markdownlint-enable MD033 -->
