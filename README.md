@@ -1,129 +1,213 @@
 # tmdb-proxy
 
-这是一个利用Vercel代理tmdb接口的仓库。
+面向自建媒体库的单域名 TMDB 与 TheTVDB 反向代理与多级缓存服务，基于 Go 构建。适用于 MoviePilot、Emby、播放器及自建刮削脚本在受限网络或高频刮削场景下稳定访问元数据与海报资源。
 
-完全免费，但是每月有100GB流量限制，自用的话是完全够用的。
+## 核心特性
 
-## 部署
+- **单域名聚合 TMDB 与 TheTVDB**：按路径前缀无冲突分流至 TMDB API（`/3/`、`/4/`）、TMDB 图片（`/t/p/`）、TVDB v4 API（`/v4/`）与 TVDB 图片（`/banners/`、`/tvdb-art/`）。
+- **原生 HTTP/2 连接池与独立容错**：基于 Go `net/http` HTTP/2 多路复用，各上游独立配置令牌桶限流、幂等重试与三态断路器，单个上游波动不会牵连其他上游。
+- **L1 SIEVE 内存 + L2 磁盘持久化缓存**：API 元数据采用 32 分片进程内 SIEVE 淘汰算法与本地磁盘原子文件持久化，重启后缓存不丢失；图片跳过进程内存直接落盘流式读取，由系统 Page Cache 承接热点。
+- **极简静态容器镜像**：容器镜像基于 `scratch` 构建，仅包含静态二进制、CA 根证书与内嵌 `time/tzdata` 时区数据，总镜像体积约 7~8 MB。
+- **压缩态存储与零解析转发**：API 上游响应直接以 `gzip` 原始字节存入缓存，不进行 JSON 反序列化，客户端支持 `gzip` 时零解压透传。
+- **并发去重与条件刷新**：使用 `singleflight` 合并并发 miss，结合 stale-while-revalidate 与 `If-None-Match` / `If-Modified-Since` 条件回源（上游返回 `304` 原地续期）。
+- **可观测性**：提供并行上游探活 `/healthz`、按 `provider` 分维度的 Prometheus `/metrics`，以及自动脱敏 `api_key` 的 JSON 结构化日志。
 
-[![Vercel](https://vercel.com/button)](https://vercel.com/import/project?template=https://github.com/imaliang/tmdb-proxy)
+## 路由映射
 
-## 使用方法
+所有上游共享同一个入口域名，按路径前缀分流：
 
-1. 部署。部署有两种方法：
-    + 一是直接点击上方按钮一键部署。
-    + 二是先fork本项目，再登录 [Vercel](https://vercel.com/) 选择自己的仓库新建。
+| 请求路径前缀 | 目标上游 | 类型 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `/3/*`、`/4/*` | `https://api.themoviedb.org` | TMDB API | 支持 `api_key` 查询参数与 `Authorization: Bearer` 鉴权 |
+| `/t/p/*` | `https://image.tmdb.org` | TMDB 图片 | 仅落盘 L2 缓存，仅 `200` 响应输出 `immutable` |
+| `/v4/*` | `https://api4.thetvdb.com` | TVDB v4 API | 透传 `POST /v4/login` 及 `Authorization: Bearer` 请求头 |
+| `/banners/*` | `https://artworks.thetvdb.com`（`404` 自动回退 `https://www.thetvdb.com`） | TVDB 图片 | 兼容新版与旧版图片路径，两者均 `404` 时短时负缓存 |
+| `/tvdb-art/*` | `https://artworks.thetvdb.com`（转发前剥离 `/tvdb-art`） | TVDB 图片兜底 | 用于访问非 `/banners/` 前缀的 TVDB 图片资源 |
+| `/` | 本地服务 | 存活检查 | 返回服务名称、状态与已启用上游列表 |
+| `/healthz` | 并行探测 TMDB API 与 TVDB API | 健康检查 | 全部可达返回 `200`，任一不可达返回 `503` |
+| `/metrics` | 本地服务 | 指标端点 | Prometheus 文本格式（0.0.4） |
 
-2. 绑定自己的域名(必须，因为自带的域名vercel.app在国内基本不可用)
-    + 如果你没有域名，可以去 [腾讯云活动域名](https://curl.qcloud.com/ScJY3Hev) 注册一个，新用户1元1年。
+未匹配上述前缀的路径返回 `404`。
 
-3. 你自己绑定的域名就是tmdb的代理域名，会代理 api.themoviedb.org 和 image.tmdb.org
+## 快速部署
 
-## Docker 部署
+### Docker Compose
 
-本项目也支持作为一个普通 Node 服务用 Docker 部署（同时代理 API 与图片）。
+1. 准备 `compose.yaml` 并挂载持久化缓存目录（参考仓库根目录的 `compose.yaml`）：
 
-### 运行
-
-```bash
-docker build -t tmdb-proxy .
-docker run --rm -p 3000:3000 tmdb-proxy
+```yaml
+services:
+  tmdb-proxy:
+    image: ghcr.io/xxllllll/tmdb-proxy:latest
+    container_name: tmdb-proxy
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./data/cache:/data/cache
+    environment:
+      TZ: Asia/Shanghai
+      CACHE_MEM_MAX_MB: 256
+      CACHE_DISK_MAX_GB: 10
+      CACHE_SHARE_PUBLIC: "true"
 ```
 
-使用 GHCR 镜像（需要先把 `compose.yaml` 里的镜像地址改成你自己的）：
+2. 启动容器：
 
 ```bash
-docker compose -f compose.yaml up -d
+docker compose up -d
 ```
 
-### 反向代理压缩建议
+### 本地源码运行
 
-API 响应在本服务内会透明解压（gzip/br/deflate）再转发/缓存，因此 API 响应不会带 `Content-Encoding`；图片是原始字节流透传，保持上游原样。如果前面挂了 Nginx / Traefik / Caddy，建议只对 API 路径开启 gzip，图片路径（`/t/p/*`）保持不压缩——JPEG/WebP 已经是压缩格式，再压一遍只会白耗 CPU。
-
-验收（把 `localhost:3000` 换成你的入口地址，需要你自己的 TMDB 凭证）：
+要求 Go 1.26 及以上版本：
 
 ```bash
-# API：第二次请求应命中缓存（X-Cache: HIT，且带 Cache-Control/Age 头）
-curl -sS -D- -o /dev/null 'http://localhost:3000/3/configuration?api_key=<YOUR_TMDB_API_KEY>'
-curl -sS -D- -o /dev/null 'http://localhost:3000/3/configuration?api_key=<YOUR_TMDB_API_KEY>'
-
-# 健康检查：真实探测 API 上游连通性
-curl -sS 'http://localhost:3000/healthz'
-# 指标：Prometheus 文本格式
-curl -sS 'http://localhost:3000/metrics'
+CACHE_DIR=./data/cache go run ./cmd/proxy
 ```
 
-### 发布与回归
+### 前置反向代理建议（Traefik / Nginx）
 
-+ 缓存是进程内 `TtlCache`，多副本之间不共享；多副本部署会降低命中率（如需跨副本共享需引入外部缓存）。
-+ 缓存有双重预算：条目数（`MAX_CACHE_SIZE`）+ 总字节数（`CACHE_MAX_BYTES`），超预算时按最早过期优先淘汰；单条超 `MAX_CACHE_BODY_BYTES` 不缓存。
-+ 过期条目会保留一个 `CACHE_STALE_TTL_MS` 窗口用于 stale-while-revalidate：过期后先回旧数据（响应带 `Warning: 110`），同时后台单飞刷新，刷新失败继续用旧值。
-+ 404 响应会以 `NEGATIVE_CACHE_TTL_MS`（默认 5 分钟）负缓存：客户端反复请求不存在的资源（如 `episode/0`）不再每次回源；命中时原样返回 404 和 TMDB 错误体。其余非 200 状态（401/403/5xx 等）不缓存。
-+ 上游故障保护：建连/无活动超时、幂等请求重试（网络错误 + 429 Retry-After 退避 + 5xx）、断路器（连续失败阈值后快速失败并半开探测）。
+- **压缩策略**：本服务已对 API 响应维护 `gzip` 压缩态并按客户端 `Accept-Encoding` 透传；图片本身为已压缩格式（JPEG / WebP / PNG）。前置反向代理无需对 `/t/p/*`、`/banners/*`、`/tvdb-art/*` 启用压缩。
+- **缓存头策略**：本服务仅对 `200` 图片响应输出 `Cache-Control: public, max-age=..., immutable`，不对 `404` 或错误响应加 `immutable`。前置反向代理无需再用中间件强行覆盖图片 `Cache-Control`。
+- **内网协议（`h2c`）**：本服务监听端口同时支持 HTTP/1.1 与明文 HTTP/2（`h2c`）；使用 Traefik 时可在服务标签中配置 `traefik.http.services.<svc>.loadbalancer.server.scheme=h2c`，实现前置反代与容器间的单连接多路复用。
 
-### 示例
+## 客户端接入与验收
 
-API（需要你自己的 TMDB 凭证，二选一）：
+### MoviePilot
+
+在 MoviePilot 配置中将 TMDB API 与图片域名指向本服务域名，并把该域名加入安全图片域名列表（`SECURITY_IMAGE_DOMAINS`）：
+
+```env
+TMDB_API_DOMAIN=tmdb.example.com
+TMDB_IMAGE_DOMAIN=tmdb.example.com
+```
+
+### 常用验收命令
+
+将 `https://tmdb.example.com` 替换为实际入口地址：
 
 ```bash
-curl -H 'Authorization: Bearer <YOUR_TMDB_TOKEN>' 'http://localhost:3000/3/configuration'
-# 或：curl 'http://localhost:3000/3/configuration?api_key=<YOUR_TMDB_API_KEY>'
+# 1. 存活与上游连通性探活
+curl -sS https://tmdb.example.com/
+curl -sS https://tmdb.example.com/healthz
+
+# 2. TMDB API（第一次 MISS，第二次 HIT）
+curl -sS -D- -o /dev/null 'https://tmdb.example.com/3/configuration?api_key=<YOUR_TMDB_API_KEY>'
+curl -sS -D- -o /dev/null 'https://tmdb.example.com/3/configuration?api_key=<YOUR_TMDB_API_KEY>'
+
+# 3. TMDB 图片（第二次应命中磁盘缓存 X-Cache: HIT-DISK）
+curl -sS -D- -o /dev/null 'https://tmdb.example.com/t/p/original/aWTfsoyRQNKxvI2EOLOEPKyxDqr.jpg'
+curl -sS -D- -o /dev/null 'https://tmdb.example.com/t/p/original/aWTfsoyRQNKxvI2EOLOEPKyxDqr.jpg'
+
+# 4. TVDB v4 登录（POST /v4/login 必须透传不缓存，X-Cache: BYPASS）与查询
+TOKEN=$(curl -sS -X POST https://tmdb.example.com/v4/login \
+  -H 'Content-Type: application/json' \
+  -d '{"apikey":"<YOUR_TVDB_API_KEY>"}' | jq -r '.data.token')
+curl -sS -D- -o /dev/null -H "Authorization: Bearer ${TOKEN}" \
+  'https://tmdb.example.com/v4/series/75897'
+
+# 5. Prometheus 指标
+curl -sS https://tmdb.example.com/metrics
 ```
 
-图片：
+## 缓存与容错机制
+
+### 分层 TTL
+
+| 资源类别 | 适用范围 | 默认 Fresh TTL | 默认 Stale TTL | 存储位置 |
+| :--- | :--- | :--- | :--- | :--- |
+| 静态图片 | `/t/p/*`、`/banners/*`、`/tvdb-art/*` | `720h`（30 天） | `720h`（30 天） | 仅 L2 磁盘 |
+| 常规 API 详情与配置 | 默认所有可缓存 `/3/*`、`/4/*`、`/v4/*` `GET` 请求 | `72h`（3 天） | `168h`（7 天） | L1 内存 + L2 磁盘 |
+| 高频变动列表与搜索 | `/3/search/*`、`/3/trending/*`、`/3/discover/*`、`/3/changes`、`*/changes`、`/3/movie/now_playing`、`/3/movie/upcoming`、`/3/tv/airing_today`、`/3/tv/on_the_air`、`/v4/search*`、`/v4/updates*` | `30m` | `2h` | L1 内存 + L2 磁盘 |
+| `404` 负缓存 | 可缓存路径返回的 `404` 响应 | `5m` | 无 | 仅 L1 内存 |
+
+### 跳过缓存的请求
+
+以下请求始终直接透传上游（`X-Cache: BYPASS`），不读取也不写入缓存：
+
+- 所有非 `GET` 的 API 请求（如 `POST /v4/login`），以及非 `GET`/`HEAD` 的图片请求。
+- 账号与私有路径：`/3/account*`、`/4/account*`、`/3/authentication*`、`/4/auth*`、`/3/guest_session*`、`/4/list*`、`/v4/login`、`/v4/user*`、`/v4/favorites*`。
+- 上游响应带 `Cache-Control: private` 或 `no-store` 的结果。
+- 除 `200` 与 `404` 以外的错误状态码（如 `401`、`403`、`429`、`5xx`）。
+
+### 共享缓存与鉴权边界
+
+- **查询参数归一化**：缓存键按查询参数名排序生成，参数顺序不同可共享同一缓存条目。
+- **跨凭证共享（`CACHE_SHARE_PUBLIC=true`）**：对公开只读元数据接口，若请求携带 `api_key` 或 `Authorization`，生成缓存键时自动剥离凭证，使不同客户端以及每月轮换后的 TVDB JWT 共享同一份缓存。若请求未携带任何凭证，则跳过共享缓存并透传给上游返回 `401`。
+- 若需要按客户端凭证严格隔离缓存，将 `CACHE_SHARE_PUBLIC` 设为 `false`。
+
+### 磁盘缓存水位管理
+
+L2 磁盘缓存采用两级哈希目录（`<CACHE_DIR>/<h[0:2]>/<h[2:4]>/<sha256>`），通过临时文件加 `rename` 原子写入，避免异常重启产生损坏文件。后台回收协程每 10 分钟或总大小超过 `CACHE_DISK_MAX_GB` 时执行清理：优先删除超出 Stale 窗口的过期文件，若仍超限则按最近访问时间（`mtime`）从旧到新淘汰至上限的 90%。
+
+## 环境变量
+
+所有变量均有默认值，未设置时直接按默认配置运行。
+
+| 环境变量 | 默认值 | 类型 / 单位 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `ADDR` | `:3000` | 地址 | HTTP 监听地址（未设置 `ADDR` 时也兼容读取 `PORT`） |
+| `TZ` | `Asia/Shanghai` | 时区 | 容器运行与日志时间戳时区 |
+| `CACHE_DIR` | `/data/cache` | 路径 | L2 磁盘缓存目录；设为空字符串可禁用磁盘缓存 |
+| `CACHE_MEM_MAX_MB` | `256` | 整数（MiB） | L1 进程内 SIEVE 缓存字节上限；`0` 禁用 L1 |
+| `CACHE_DISK_MAX_GB` | `10` | 整数（GiB） | L2 磁盘缓存总容量上限；`0` 禁用 L2 |
+| `CACHE_MAX_ENTRY_MB` | `32` | 整数（MiB） | 单条响应允许缓存的最大体积（超出时图片自动回退流式透传） |
+| `CACHE_SHARE_PUBLIC` | `true` | 布尔 | 公开只读元数据是否跨 `api_key`/JWT 共享缓存 |
+| `REWRITE_TMDB_CONFIG_IMAGE_HOST` | `false` | 布尔 | 是否把 `/3/configuration` 中的 TMDB 图片基址改写为当前反代域名 |
+| `API_TTL` | `72h` | Go duration | 常规 API 缓存新鲜期 |
+| `API_STALE_TTL` | `168h` | Go duration | 常规 API 过期后的 Stale 宽限窗口（`0` 关闭 SWR） |
+| `API_SHORT_TTL` | `30m` | Go duration | 搜索、榜单与更新类 API 缓存新鲜期 |
+| `API_SHORT_STALE_TTL` | `2h` | Go duration | 搜索、榜单与更新类 API 的 Stale 宽限窗口 |
+| `IMAGE_TTL` | `720h` | Go duration | 图片磁盘缓存新鲜期 |
+| `IMAGE_STALE_TTL` | `720h` | Go duration | 图片磁盘缓存 Stale 宽限窗口 |
+| `NEGATIVE_TTL` | `5m` | Go duration | `404` 负缓存时长（`0` 关闭负缓存） |
+| `UPSTREAM_CONNECT_TIMEOUT` | `5s` | Go duration | 上游建连与 TLS 握手超时 |
+| `UPSTREAM_HEADER_TIMEOUT` | `10s` | Go duration | 上游响应头超时 |
+| `UPSTREAM_REQUEST_TIMEOUT` | `30s` | Go duration | 单次上游完整请求超时 |
+| `UPSTREAM_MAX_RETRIES` | `1` | 整数 | 幂等请求（`GET`/`HEAD`）额外重试次数 |
+| `UPSTREAM_RETRY_DELAY` | `100ms` | Go duration | 线性退避基准间隔（`429` 优先遵循 `Retry-After`，上限 10 秒） |
+| `UPSTREAM_API_RPS` | `40` | 浮点数 | 单个 API 上游每秒令牌速率（`0` 关闭限流） |
+| `UPSTREAM_API_BURST` | 同 `UPSTREAM_API_RPS` | 整数 | 单个 API 上游突发令牌容量 |
+| `BREAKER_FAILURE_THRESHOLD` | `5` | 整数 | 单个上游连续失败触发熔断的次数阈值 |
+| `BREAKER_RESET_TIMEOUT` | `30s` | Go duration | 熔断打开后进入半开探测的等待时长 |
+| `SHUTDOWN_TIMEOUT` | `10s` | Go duration | 收到 `SIGINT`/`SIGTERM` 后的优雅关闭宽限期 |
+| `LOG_LEVEL` | `info` | 枚举 | 日志级别：`debug`、`info`、`warn`、`error` |
+| `TMDB_API_ORIGIN` | `https://api.themoviedb.org` | URL | 覆盖 TMDB API 上游地址 |
+| `TMDB_IMAGE_ORIGIN` | `https://image.tmdb.org` | URL | 覆盖 TMDB 图片上游地址 |
+| `TVDB_API_ORIGIN` | `https://api4.thetvdb.com` | URL | 覆盖 TVDB v4 API 上游地址 |
+| `TVDB_ARTWORK_ORIGIN` | `https://artworks.thetvdb.com` | URL | 覆盖 TVDB 主图片上游地址 |
+| `TVDB_LEGACY_ORIGIN` | `https://www.thetvdb.com` | URL | 覆盖 TVDB 旧版 `/banners/` 回退上游地址 |
+
+## 监控、响应头与排障
+
+### 响应头说明
+
+- `X-Request-Id`：请求追踪 ID（客户端传入时沿用，未传入时自动生成），与日志字段 `request_id` 对应。
+- `X-Cache`：缓存状态，可能取值包括 `HIT`（L1 内存命中）、`HIT-DISK`（L2 磁盘命中）、`STALE`（返回旧缓存并后台刷新，同时带 `Warning: 110`）、`NEGATIVE`（`404` 负缓存命中）、`MISS`（未命中回源）、`BYPASS`（不参与缓存）。
+- `Age`：缓存条目的已存放秒数。
+
+### Prometheus 指标（`/metrics`）
+
+- `media_proxy_requests_total{provider,status_class}`：业务请求总数（`/healthz`、`/`、`/metrics` 不计入）。
+- `media_proxy_cache_total{provider,result}`：按缓存结果（`mem_hit`、`disk_hit`、`stale`、`miss`、`negative_hit`、`bypass`）统计的次数。
+- `media_proxy_singleflight_shared_total{provider}`：被 `singleflight` 合并共享的并发 miss 次数。
+- `media_proxy_upstream_requests_total{provider}` / `retries` / `errors` / `304` / `429` / `5xx`：各上游回源与异常统计。
+- `media_proxy_circuit_state{provider}`：断路器当前状态（`0` 关闭、`1` 半开、`2` 熔断打开）。
+- `media_proxy_cache_mem_entries` / `media_proxy_cache_mem_bytes` / `media_proxy_cache_disk_entries` / `media_proxy_cache_disk_bytes`：L1/L2 实时占用。
+
+### 日志行为
+
+- 容器标准输出为单行 JSON 日志；URL 中的 `api_key` 会自动脱敏为 `REDACTED`，客户端 `api_key` 携带零宽字符或空白字符时自动清洗并记录 `api_key_sanitized=true`。
+- `/healthz` 正常探测仅输出在 `debug` 级别，避免刷屏；探测异常（`503`）自动以 `warn` 级别记录。
+
+## 本地开发与验证
 
 ```bash
-curl -I 'http://localhost:3000/t/p/original/xxxx.jpg'
+# 静态检查与竞态测试
+go vet ./...
+go test -race -count=1 ./...
+
+# 交叉编译 Linux ARM64 静态二进制
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o media-proxy ./cmd/proxy
 ```
-
-### 环境变量
-
-+ `PORT`：监听端口（默认 3000）
-+ `TZ`：日志时间戳时区（如 `Asia/Shanghai`；不设置则用容器默认时区）
-+ `TMDB_API_BASE_URL`：TMDB API 上游（默认 `https://api.themoviedb.org`）
-+ `TMDB_IMAGE_BASE_URL`：TMDB 图片上游（默认 `https://image.tmdb.org`）
-+ `UPSTREAM_FORWARD_ALL_HEADERS`：是否透传所有请求头（默认 `false`，只透传白名单）
-+ `UPSTREAM_KEEP_ALIVE`：是否启用上游 keep-alive（默认 `false`）
-+ `UPSTREAM_CONNECT_TIMEOUT_MS`：上游建连超时（默认 5000）
-+ `UPSTREAM_INACTIVITY_TIMEOUT_MS`：上游响应体无活动超时（默认 10000）
-+ `UPSTREAM_MAX_RETRIES`：幂等请求（GET/HEAD）额外重试次数（默认 1，即最多 2 次尝试）
-+ `UPSTREAM_RETRY_DELAY_MS`：重试间隔（默认 50）
-+ `UPSTREAM_CIRCUIT_BREAKER_THRESHOLD`：断路器连续失败阈值（默认 5）
-+ `UPSTREAM_CIRCUIT_BREAKER_RESET_MS`：断路器打开后的复位窗口（默认 30000，之后半开探测）
-+ `UPSTREAM_MAX_BODY_BYTES`：API 响应体上限，超限返回 502（默认 16777216，防内存打爆）
-+ `CACHE_DURATION_MS`：API GET 缓存 TTL（默认 600000）
-+ `CACHE_STALE_TTL_MS`：过期条目保留为 stale 的窗口（默认等于 `CACHE_DURATION_MS`，0 关闭 SWRE）
-+ `NEGATIVE_CACHE_TTL_MS`：404 负缓存 TTL（默认 300000；0 关闭，即 404 每次都回源）
-+ `CACHE_MAX_BYTES`：缓存总字节预算（默认 134217728，超预算按最早过期优先淘汰）
-+ `CACHE_MISS_SINGLEFLIGHT`：是否合并同一 cacheKey 的并发 cache miss（默认 `true`）
-+ `MAX_CACHE_SIZE`：最大缓存条目数（默认 1000）
-+ `MAX_CACHE_BODY_BYTES`：单条缓存最大响应体（默认 1048576）
-+ `ACCESS_LOG_SAMPLE_RATE`：访问日志采样率（`0..1`，默认 `1`；仅对 <400 的 `request.end` 生效，4xx/5xx/aborted 仍全量记录）
-+ `SHUTDOWN_TIMEOUT_MS`：优雅关闭宽限期（默认 10000，超时强制退出）
-
-### 日志与排障
-
-+ 容器日志会输出 JSON 行日志（`request.end`/`request.aborted`/`config`/`cache.*`/`proxy.error`），包含 `request_id`、`path`（会对 `api_key` 脱敏）、上游状态/耗时、缓存命中信息等；时间戳为本地时区（`TZ`）。
-+ 每个响应会带 `X-Request-Id`，方便把客户端请求和后端日志关联起来。
-+ 缓存命中响应带 `X-Cache: HIT/STALE/MISS`、`Cache-Control`、`Age` 头，stale 响应额外带 `Warning: 110`。
-+ 如果请求里的 `api_key` 带有零宽字符/空白字符，会自动清理，并在日志里标记 `api_key_sanitized=true`。
-+ 上游故障会按策略重试（网络错误/429/5xx，仅 GET/HEAD），并用 `upstream_attempts`/`upstream_retry_reason`/`upstream_retry_delay_ms` 记录；连续失败会打开断路器（`circuit_rejected_total` 计数，`/metrics` 可查状态）。
-+ 运维端点：`/`（存活）、`/healthz`（真实探测 API 上游）、`/metrics`（Prometheus 文本：请求/缓存命中率/上游错误/内存/缓存占用/断路器状态）。
-
-## GitHub Actions 自动构建镜像
-
-仓库内已添加工作流（`.github/workflows/docker.yml`），推送到 `main/master` 或打 tag（`v*`）时会构建并推送到 GHCR：
-
-```bash
-docker pull ghcr.io/<owner>/<repo>:latest
-```
-
-## 感谢
-
-[本项目 CDN 加速及安全防护由 Tencent EdgeOne 赞助](https://edgeone.ai/zh?from=github)
-
-<!-- markdownlint-disable MD033 -->
-<a href="https://edgeone.ai/zh?from=github">
-  <img src="https://edgeone.ai/media/34fe3a45-492d-4ea4-ae5d-ea1087ca7b4b.png" width="400" alt="Tencent EdgeOne">
-</a>
-<!-- markdownlint-enable MD033 -->
