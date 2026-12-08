@@ -5,27 +5,23 @@ services:
     restart: unless-stopped
     ports:
       - "3000:3000"
+    volumes:
+      - ./data/cache:/data/cache
     environment:
       TZ: Asia/Shanghai
-      PORT: 3000
-      HOST: 0.0.0.0
-      TMDB_API_BASE_URL: https://api.themoviedb.org
-      TMDB_IMAGE_BASE_URL: https://image.tmdb.org
-      UPSTREAM_FORWARD_ALL_HEADERS: false
-      UPSTREAM_KEEP_ALIVE: false
-      UPSTREAM_CONNECT_TIMEOUT_MS: 5000
-      UPSTREAM_INACTIVITY_TIMEOUT_MS: 10000
-      UPSTREAM_MAX_RETRIES: 1
-      UPSTREAM_RETRY_DELAY_MS: 50
-      UPSTREAM_CIRCUIT_BREAKER_THRESHOLD: 5
-      UPSTREAM_CIRCUIT_BREAKER_RESET_MS: 30000
-      UPSTREAM_MAX_BODY_BYTES: 16777216
-      CACHE_DURATION_MS: 600000
-      CACHE_STALE_TTL_MS: 600000
-      NEGATIVE_CACHE_TTL_MS: 300000
-      CACHE_MAX_BYTES: 134217728
-      CACHE_MISS_SINGLEFLIGHT: true
-      MAX_CACHE_SIZE: 1000
-      MAX_CACHE_BODY_BYTES: 1048576
-      ACCESS_LOG_SAMPLE_RATE: 1
-      SHUTDOWN_TIMEOUT_MS: 10000
+      ADDR: ":3000"
+      CACHE_DIR: /data/cache
+      CACHE_MEM_MAX_MB: 256
+      CACHE_DISK_MAX_GB: 10
+      CACHE_MAX_ENTRY_MB: 32
+      CACHE_SHARE_PUBLIC: "true"
+      REWRITE_TMDB_CONFIG_IMAGE_HOST: "false"
+      API_TTL: 72h
+      API_STALE_TTL: 168h
+      API_SHORT_TTL: 30m
+      API_SHORT_STALE_TTL: 2h
+      IMAGE_TTL: 720h
+      IMAGE_STALE_TTL: 720h
+      NEGATIVE_TTL: 5m
+      UPSTREAM_API_RPS: 40
+      LOG_LEVEL: info
