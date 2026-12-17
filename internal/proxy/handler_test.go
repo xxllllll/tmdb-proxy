@@ -175,7 +175,7 @@ func TestTMDBAPICachingGzipRewriteAndNegative(t *testing.T) {
 	if rec.Code != 200 || rec.Header().Get("X-Cache") != "MISS" || rec.Header().Get("Content-Encoding") != "gzip" {
 		t.Fatalf("unexpected 1st resp: code=%d headers=%v", rec.Code, rec.Header())
 	}
-	if !strings.Contains(rec.Header().Get("Cache-Control"), "max-age=259200") {
+	if !strings.Contains(rec.Header().Get("Cache-Control"), "max-age=3600") {
 		t.Fatalf("expected proxy TTL Cache-Control, got %q", rec.Header().Get("Cache-Control"))
 	}
 
@@ -529,6 +529,375 @@ func TestH2CSupport(t *testing.T) {
 
 	if resp.StatusCode != http.StatusOK || resp.ProtoMajor != 2 {
 		t.Fatalf("expected HTTP/2 200 over h2c, got proto=%s status=%d", resp.Proto, resp.StatusCode)
+	}
+}
+
+func waitUntil(t *testing.T, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestCacheControlRevalidation304RefreshDiskAndError(t *testing.T) {
+	var mode atomic.Int32 // 0=v1, 1=304-on-etag1, 2=v2, 3=503-error, 4=404-then-200, 5=200, 6=404-purge, 7=no-store-purge
+	var leakedHeader atomic.Bool
+
+	env := newTestEnv(t, func(cfg *config.Config) {
+		cfg.APITTL = 1 * time.Hour
+		cfg.APIStaleTTL = 24 * time.Hour
+		cfg.NegativeTTL = 5 * time.Minute
+		cfg.UpstreamMaxRetries = 0
+	}, map[string]http.HandlerFunc{
+		router.ProviderTMDBAPI: func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Cache-Control") != "" || r.Header.Get("Pragma") != "" {
+				leakedHeader.Store(true)
+			}
+			switch r.URL.Path {
+			case "/3/tv/229192/season/1":
+				switch mode.Load() {
+				case 0:
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("ETag", `"etag-v1"`)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ep":107,"name":"第 107 集"}`))
+				case 1:
+					if r.Header.Get("If-None-Match") == `"etag-v1"` {
+						w.WriteHeader(http.StatusNotModified)
+						return
+					}
+					w.WriteHeader(http.StatusInternalServerError)
+				case 2:
+					if r.Header.Get("If-None-Match") != `"etag-v1"` {
+						t.Errorf("expected If-None-Match etag-v1 on refresh, got %q", r.Header.Get("If-None-Match"))
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("ETag", `"etag-v2"`)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ep":107,"name":"我叫孟三竖"}`))
+				case 3:
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"error":"upstream down"}`))
+				case 6:
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"status_code":34}`))
+				case 7:
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("Cache-Control", "no-store")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ep":107,"private":true}`))
+				}
+			case "/3/tv/888888/season/1":
+				if mode.Load() == 4 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"status_code":34}`))
+					return
+				}
+				if r.Header.Get("If-None-Match") != "" {
+					t.Errorf("negative cache must not send If-None-Match, got %q", r.Header.Get("If-None-Match"))
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":888888,"ok":true}`))
+			case "/3/tv/777777/season/1":
+				if r.Header.Get("If-Modified-Since") == "Mon, 15 Dec 2025 00:00:00 GMT" {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Last-Modified", "Mon, 15 Dec 2025 00:00:00 GMT")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":777777,"lm":true}`))
+			case "/3/tv/666666/season/1":
+				// No ETag/Last-Modified stored; client-sent If-None-Match must be stripped.
+				if r.Header.Get("If-None-Match") != "" || r.Header.Get("If-Modified-Since") != "" {
+					t.Errorf("client conditional headers must be stripped, got INM=%q IMS=%q",
+						r.Header.Get("If-None-Match"), r.Header.Get("If-Modified-Since"))
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":666666,"v":2}`))
+			}
+		},
+	})
+	defer env.cleanup()
+
+	targetURL := "https://tmdb.thkss.com/3/tv/229192/season/1?api_key=k&append_to_response=translations&language=zh-CN"
+	cacheKey := "tmdb_api:/3/tv/229192/season/1?append_to_response=translations&language=zh-CN"
+
+	// 1. Seed canonical cache with v1 and wait for L2 disk write.
+	rec1 := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, targetURL, nil))
+	if rec1.Code != 200 || rec1.Header().Get("X-Cache") != "MISS" || !strings.Contains(rec1.Body.String(), "第 107 集") {
+		t.Fatalf("seed failed: code=%d xcache=%s body=%s", rec1.Code, rec1.Header().Get("X-Cache"), rec1.Body.String())
+	}
+	waitUntil(t, "initial L2 disk write", func() bool {
+		_, st, _ := env.disk.GetBytes(cacheKey)
+		return st == cache.StateFresh
+	})
+
+	// 2. Advance 30m (still fresh), send Cache-Control: no-cache -> upstream 304 -> REVALIDATED, Age reset to 0.
+	env.now.Add(1800)
+	mode.Store(1)
+	reqReval := httptest.NewRequest(http.MethodGet, targetURL, nil)
+	reqReval.Header.Set("Cache-Control", `no-cache="Set-Cookie, ETag"`)
+	reqReval.Header.Set("Pragma", "no-cache")
+	recReval := httptest.NewRecorder()
+	env.handler.ServeHTTP(recReval, reqReval)
+	if recReval.Code != 200 || recReval.Header().Get("X-Cache") != "REVALIDATED" || recReval.Header().Get("Age") != "0" {
+		t.Fatalf("expected 200 REVALIDATED Age=0, got code=%d headers=%v", recReval.Code, recReval.Header())
+	}
+	if !strings.Contains(recReval.Body.String(), "第 107 集") {
+		t.Fatalf("unexpected 304 body: %s", recReval.Body.String())
+	}
+
+	// 3. Advance >1h past previous expiry so L2 becomes STALE, evict L1, send max-age="0" -> 304 renews L1+L2.
+	env.now.Add(4000)
+	env.mem.Delete(cacheKey)
+	if _, st, _ := env.disk.GetBytes(cacheKey); st != cache.StateStale {
+		t.Fatalf("expected L2 entry to be STALE before disk 304 revalidation, got %v", st)
+	}
+	reqMaxAge0 := httptest.NewRequest(http.MethodGet, targetURL, nil)
+	reqMaxAge0.Header.Set("Cache-Control", `private, max-age="0"`)
+	recDiskReval := httptest.NewRecorder()
+	env.handler.ServeHTTP(recDiskReval, reqMaxAge0)
+	if recDiskReval.Code != 200 || recDiskReval.Header().Get("X-Cache") != "REVALIDATED" || !strings.Contains(recDiskReval.Body.String(), "第 107 集") {
+		t.Fatalf("disk revalidation failed: code=%d xcache=%s body=%s", recDiskReval.Code, recDiskReval.Header().Get("X-Cache"), recDiskReval.Body.String())
+	}
+	if _, st := env.mem.Get(cacheKey); st != cache.StateFresh {
+		t.Fatalf("expected L2 304 revalidation to promote entry to L1 fresh, got state=%v", st)
+	}
+	// Confirm L2 disk metadata itself was renewed to StateFresh (not stuck in StateStale).
+	waitUntil(t, "L2 disk 304 TTL extension", func() bool {
+		_, st, _ := env.disk.GetBytes(cacheKey)
+		return st == cache.StateFresh
+	})
+	env.mem.Delete(cacheKey)
+	recAfterDisk304 := httptest.NewRecorder()
+	env.handler.ServeHTTP(recAfterDisk304, httptest.NewRequest(http.MethodGet, targetURL, nil))
+	if recAfterDisk304.Code != 200 || recAfterDisk304.Header().Get("X-Cache") != "HIT-DISK" {
+		t.Fatalf("expected fresh HIT-DISK after L2 304 renewal, got %d %s", recAfterDisk304.Code, recAfterDisk304.Header().Get("X-Cache"))
+	}
+
+	// 4. Upstream updates to v2; Cache-Control: no-cache returns REFRESH and overwrites canonical L1+L2 cache.
+	mode.Store(2)
+	recRefresh := httptest.NewRecorder()
+	env.handler.ServeHTTP(recRefresh, reqReval)
+	if recRefresh.Code != 200 || recRefresh.Header().Get("X-Cache") != "REFRESH" || !strings.Contains(recRefresh.Body.String(), "我叫孟三竖") {
+		t.Fatalf("refresh failed: code=%d xcache=%s body=%s", recRefresh.Code, recRefresh.Header().Get("X-Cache"), recRefresh.Body.String())
+	}
+	recAfter := httptest.NewRecorder()
+	env.handler.ServeHTTP(recAfter, httptest.NewRequest(http.MethodGet, targetURL, nil))
+	if recAfter.Code != 200 || recAfter.Header().Get("X-Cache") != "HIT" || !strings.Contains(recAfter.Body.String(), "我叫孟三竖") {
+		t.Fatalf("expected canonical HIT with v2 after refresh, got code=%d xcache=%s body=%s", recAfter.Code, recAfter.Header().Get("X-Cache"), recAfter.Body.String())
+	}
+	waitUntil(t, "L2 disk v2 write", func() bool {
+		e, st, _ := env.disk.GetBytes(cacheKey)
+		return st == cache.StateFresh && e != nil && strings.Contains(string(e.Body), "我叫孟三竖")
+	})
+	env.mem.Delete(cacheKey)
+	recDiskV2 := httptest.NewRecorder()
+	env.handler.ServeHTTP(recDiskV2, httptest.NewRequest(http.MethodGet, targetURL, nil))
+	if recDiskV2.Code != 200 || recDiskV2.Header().Get("X-Cache") != "HIT-DISK" || !strings.Contains(recDiskV2.Body.String(), "我叫孟三竖") {
+		t.Fatalf("expected canonical L2 HIT-DISK with v2, got code=%d xcache=%s body=%s", recDiskV2.Code, recDiskV2.Header().Get("X-Cache"), recDiskV2.Body.String())
+	}
+
+	// 5. Upstream 503 during Cache-Control: no-cache must NOT silently return stale cached 200.
+	mode.Store(3)
+	recErr := httptest.NewRecorder()
+	env.handler.ServeHTTP(recErr, reqReval)
+	if recErr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 error on upstream failure during no-cache, got code=%d xcache=%s body=%s", recErr.Code, recErr.Header().Get("X-Cache"), recErr.Body.String())
+	}
+
+	// 6. Upstream 404 during Cache-Control: no-cache purges stale L2 200 and does not resurrect it after negative TTL.
+	mode.Store(6)
+	recPurge404 := httptest.NewRecorder()
+	env.handler.ServeHTTP(recPurge404, reqReval)
+	if recPurge404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 during no-cache, got %d", recPurge404.Code)
+	}
+	waitUntil(t, "L2 disk purged on 404", func() bool {
+		_, st, _ := env.disk.GetBytes(cacheKey)
+		return st == cache.StateMiss
+	})
+
+	// 6b. Live L1 negative 404 + no-cache receiving 200 no-store must also purge the L1 404 entry.
+	mode.Store(7)
+	recNegNoStore := httptest.NewRecorder()
+	env.handler.ServeHTTP(recNegNoStore, reqReval)
+	if recNegNoStore.Code != http.StatusOK || recNegNoStore.Header().Get("X-Cache") != "MISS" {
+		t.Fatalf("expected 200 MISS replacing L1 404 on no-store, got %d %s", recNegNoStore.Code, recNegNoStore.Header().Get("X-Cache"))
+	}
+	if _, st := env.mem.Get(cacheKey); st != cache.StateMiss {
+		t.Fatalf("expected L1 negative 404 purged after 200 no-store, got state=%v", st)
+	}
+
+	// 7. Re-seed v1 then return 200 Cache-Control: no-store -> must purge both L1 and L2 old 200.
+	mode.Store(0)
+	env.handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, targetURL, nil))
+	waitUntil(t, "L2 re-seeded before no-store", func() bool {
+		_, st, _ := env.disk.GetBytes(cacheKey)
+		return st == cache.StateFresh
+	})
+	mode.Store(7)
+	recNoStore := httptest.NewRecorder()
+	env.handler.ServeHTTP(recNoStore, reqReval)
+	if recNoStore.Code != http.StatusOK || recNoStore.Header().Get("X-Cache") != "MISS" {
+		t.Fatalf("expected uncached 200 MISS on no-store, got %d %s", recNoStore.Code, recNoStore.Header().Get("X-Cache"))
+	}
+	if _, st := env.mem.Get(cacheKey); st != cache.StateMiss {
+		t.Fatalf("expected L1 purged on no-store, got state=%v", st)
+	}
+	waitUntil(t, "L2 disk purged on no-store", func() bool {
+		_, st, _ := env.disk.GetBytes(cacheKey)
+		return st == cache.StateMiss
+	})
+
+	// 8. Negative 404 entry + Cache-Control: no-cache fetches live 200 once available without sending old ETag.
+	mode.Store(4)
+	negURL := "https://tmdb.thkss.com/3/tv/888888/season/1?api_key=k"
+	rec404 := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, negURL, nil))
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected initial 404, got %d", rec404.Code)
+	}
+	mode.Store(5)
+	reqNegReval := httptest.NewRequest(http.MethodGet, negURL, nil)
+	reqNegReval.Header.Set("Cache-Control", "no-cache")
+	rec200 := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec200, reqNegReval)
+	if rec200.Code != http.StatusOK || rec200.Header().Get("X-Cache") != "REFRESH" {
+		t.Fatalf("expected 200 REFRESH replacing negative 404, got code=%d xcache=%s", rec200.Code, rec200.Header().Get("X-Cache"))
+	}
+
+	// 9. Last-Modified / If-Modified-Since 304 synchronous revalidation.
+	lmURL := "https://tmdb.thkss.com/3/tv/777777/season/1?api_key=k"
+	recLM1 := httptest.NewRecorder()
+	env.handler.ServeHTTP(recLM1, httptest.NewRequest(http.MethodGet, lmURL, nil))
+	if recLM1.Code != http.StatusOK || recLM1.Header().Get("Last-Modified") == "" {
+		t.Fatalf("expected Last-Modified seed 200, got %d headers=%v", recLM1.Code, recLM1.Header())
+	}
+	reqLMReval := httptest.NewRequest(http.MethodGet, lmURL, nil)
+	reqLMReval.Header.Set("Cache-Control", "no-cache")
+	recLM2 := httptest.NewRecorder()
+	env.handler.ServeHTTP(recLM2, reqLMReval)
+	if recLM2.Code != http.StatusOK || recLM2.Header().Get("X-Cache") != "REVALIDATED" {
+		t.Fatalf("expected Last-Modified 304 REVALIDATED, got %d %s", recLM2.Code, recLM2.Header().Get("X-Cache"))
+	}
+
+	// 10. Client-supplied If-None-Match is stripped when proxy cache has no validator.
+	noValURL := "https://tmdb.thkss.com/3/tv/666666/season/1?api_key=k"
+	env.handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, noValURL, nil))
+	reqSpoof := httptest.NewRequest(http.MethodGet, noValURL, nil)
+	reqSpoof.Header.Set("Cache-Control", "no-cache")
+	reqSpoof.Header.Set("If-None-Match", `"client-etag"`)
+	reqSpoof.Header.Set("If-Modified-Since", "Mon, 15 Dec 2025 00:00:00 GMT")
+	recSpoof := httptest.NewRecorder()
+	env.handler.ServeHTTP(recSpoof, reqSpoof)
+	if recSpoof.Code != http.StatusOK || recSpoof.Header().Get("X-Cache") != "REFRESH" {
+		t.Fatalf("expected REFRESH with stripped client conditional headers, got %d %s", recSpoof.Code, recSpoof.Header().Get("X-Cache"))
+	}
+
+	if leakedHeader.Load() {
+		t.Fatal("client Cache-Control/Pragma headers must be stripped before forwarding upstream")
+	}
+
+	// 11. Verify Prometheus /metrics exports revalidate counter and upstream 304 counter.
+	recMetrics := httptest.NewRecorder()
+	env.handler.ServeHTTP(recMetrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	metricsBody := recMetrics.Body.String()
+	if !strings.Contains(metricsBody, `media_proxy_cache_total{provider="tmdb_api",result="revalidate"}`) {
+		t.Fatalf("expected revalidate cache metric, got:\n%s", metricsBody)
+	}
+	if !strings.Contains(metricsBody, `media_proxy_upstream_304_total{provider="tmdb_api"} 3`) {
+		t.Fatalf("expected 3 upstream 304s, got:\n%s", metricsBody)
+	}
+}
+
+func TestCacheControlRevalidationSingleflightAndNetworkError(t *testing.T) {
+	var hits atomic.Int32
+	var release = make(chan struct{})
+	var entered = make(chan struct{}, 1)
+
+	env := newTestEnv(t, func(cfg *config.Config) {
+		cfg.UpstreamMaxRetries = 0
+	}, map[string]http.HandlerFunc{
+		router.ProviderTMDBAPI: func(w http.ResponseWriter, r *http.Request) {
+			n := hits.Add(1)
+			if n == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("ETag", `"sf-v1"`)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"v":1}`))
+				return
+			}
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"sf-v2"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"v":2}`))
+		},
+	})
+	defer env.cleanup()
+
+	u := "https://tmdb.thkss.com/3/tv/12345/season/1?api_key=k"
+	env.handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, u, nil))
+
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, u, nil)
+			req.Header.Set("Cache-Control", "no-cache")
+			rec := httptest.NewRecorder()
+			env.handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || rec.Header().Get("X-Cache") != "REFRESH" || rec.Body.String() != `{"v":2}` {
+				t.Errorf("unexpected concurrent no-cache resp: code=%d xcache=%s body=%s", rec.Code, rec.Header().Get("X-Cache"), rec.Body.String())
+			}
+		}()
+	}
+	<-entered
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if hits.Load() != 2 {
+		t.Fatalf("expected 6 concurrent no-cache requests to coalesce into 1 upstream call (total 2), got %d", hits.Load())
+	}
+
+	// Network error (closed upstream server) during no-cache must return 502, never stale 200.
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL, _ := url.Parse(closedSrv.URL)
+	closedSrv.Close()
+	env.handler.clients[router.ProviderTMDBAPI] = upstream.NewClient(upstream.Options{
+		Provider:       router.ProviderTMDBAPI,
+		Origin:         closedURL,
+		ConnectTimeout: 500 * time.Millisecond,
+		HeaderTimeout:  500 * time.Millisecond,
+		RequestTimeout: 1 * time.Second,
+		MaxRetries:     0,
+		Breaker:        upstream.NewBreaker(5, 30*time.Second),
+		Metrics:        env.reg,
+	})
+	reqNetErr := httptest.NewRequest(http.MethodGet, u, nil)
+	reqNetErr.Header.Set("Cache-Control", "no-cache")
+	recNetErr := httptest.NewRecorder()
+	env.handler.ServeHTTP(recNetErr, reqNetErr)
+	if recNetErr.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 Bad Gateway on upstream network error during no-cache, got %d %s", recNetErr.Code, recNetErr.Body.String())
 	}
 }
 

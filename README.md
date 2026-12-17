@@ -118,7 +118,7 @@ curl -sS https://tmdb.example.com/metrics
 | 资源类别 | 适用范围 | 默认 Fresh TTL | 默认 Stale TTL | 存储位置 |
 | :--- | :--- | :--- | :--- | :--- |
 | 静态图片 | `/t/p/*`、`/banners/*`、`/tvdb-art/*` | `720h`（30 天） | `720h`（30 天） | 仅 L2 磁盘 |
-| 常规 API 详情与配置 | 默认所有可缓存 `/3/*`、`/4/*`、`/v4/*` `GET` 请求 | `72h`（3 天） | `168h`（7 天） | L1 内存 + L2 磁盘 |
+| 常规 API 详情与配置 | 默认所有可缓存 `/3/*`、`/4/*`、`/v4/*` `GET` 请求 | `1h` | `24h` | L1 内存 + L2 磁盘 |
 | 高频变动列表与搜索 | `/3/search/*`、`/3/trending/*`、`/3/discover/*`、`/3/changes`、`*/changes`、`/3/movie/now_playing`、`/3/movie/upcoming`、`/3/tv/airing_today`、`/3/tv/on_the_air`、`/v4/search*`、`/v4/updates*` | `30m` | `2h` | L1 内存 + L2 磁盘 |
 | `404` 负缓存 | 可缓存路径返回的 `404` 响应 | `5m` | 无 | 仅 L1 内存 |
 
@@ -155,8 +155,8 @@ L2 磁盘缓存采用两级哈希目录（`<CACHE_DIR>/<h[0:2]>/<h[2:4]>/<sha256
 | `CACHE_MAX_ENTRY_MB` | `32` | 整数（MiB） | 单条响应允许缓存的最大体积（超出时图片自动回退流式透传） |
 | `CACHE_SHARE_PUBLIC` | `true` | 布尔 | 公开只读元数据是否跨 `api_key`/JWT 共享缓存 |
 | `REWRITE_TMDB_CONFIG_IMAGE_HOST` | `false` | 布尔 | 是否把 `/3/configuration` 中的 TMDB 图片基址改写为当前反代域名 |
-| `API_TTL` | `72h` | Go duration | 常规 API 缓存新鲜期 |
-| `API_STALE_TTL` | `168h` | Go duration | 常规 API 过期后的 Stale 宽限窗口（`0` 关闭 SWR） |
+| `API_TTL` | `1h` | Go duration | 常规 API 缓存新鲜期 |
+| `API_STALE_TTL` | `24h` | Go duration | 常规 API 过期后的 Stale 宽限窗口（`0` 关闭 SWR） |
 | `API_SHORT_TTL` | `30m` | Go duration | 搜索、榜单与更新类 API 缓存新鲜期 |
 | `API_SHORT_STALE_TTL` | `2h` | Go duration | 搜索、榜单与更新类 API 的 Stale 宽限窗口 |
 | `IMAGE_TTL` | `720h` | Go duration | 图片磁盘缓存新鲜期 |
@@ -184,13 +184,13 @@ L2 磁盘缓存采用两级哈希目录（`<CACHE_DIR>/<h[0:2]>/<h[2:4]>/<sha256
 ### 响应头说明
 
 - `X-Request-Id`：请求追踪 ID（客户端传入时沿用，未传入时自动生成），与日志字段 `request_id` 对应。
-- `X-Cache`：缓存状态，可能取值包括 `HIT`（L1 内存命中）、`HIT-DISK`（L2 磁盘命中）、`STALE`（返回旧缓存并后台刷新，同时带 `Warning: 110`）、`NEGATIVE`（`404` 负缓存命中）、`MISS`（未命中回源）、`BYPASS`（不参与缓存）。
+- `X-Cache`：缓存状态，可能取值包括 `HIT`（L1 内存命中）、`HIT-DISK`（L2 磁盘命中）、`STALE`（返回旧缓存并后台刷新，同时带 `Warning: 110`）、`REVALIDATED`（API 路由收到客户端 `Cache-Control: no-cache`/`max-age=0` 同步条件重验命中上游 `304` 并原地续期）、`REFRESH`（API 路由同步重验拿到上游新 `200` 并原地覆盖主缓存）、`NEGATIVE`（`404` 负缓存命中）、`MISS`（未命中回源）、`BYPASS`（不参与缓存）。
 - `Age`：缓存条目的已存放秒数。
 
 ### Prometheus 指标（`/metrics`）
 
 - `media_proxy_requests_total{provider,status_class}`：业务请求总数（`/healthz`、`/`、`/metrics` 不计入）。
-- `media_proxy_cache_total{provider,result}`：按缓存结果（`mem_hit`、`disk_hit`、`stale`、`miss`、`negative_hit`、`bypass`）统计的次数。
+- `media_proxy_cache_total{provider,result}`：按缓存结果（`mem_hit`、`disk_hit`、`stale`、`revalidate`、`miss`、`negative_hit`、`bypass`）统计的次数。
 - `media_proxy_singleflight_shared_total{provider}`：被 `singleflight` 合并共享的并发 miss 次数。
 - `media_proxy_upstream_requests_total{provider}` / `retries` / `errors` / `304` / `429` / `5xx`：各上游回源与异常统计。
 - `media_proxy_circuit_state{provider}`：断路器当前状态（`0` 关闭、`1` 半开、`2` 熔断打开）。

@@ -37,13 +37,20 @@ var hopByHopHeaders = map[string]struct{}{
 }
 
 var strippedRequestHeaders = map[string]struct{}{
-	"Host":              {},
-	"Cookie":            {},
-	"Accept-Encoding":   {},
-	"X-Forwarded-For":   {},
-	"X-Forwarded-Host":  {},
-	"X-Forwarded-Proto": {},
-	"X-Real-Ip":         {},
+	"Host":                {},
+	"Cookie":              {},
+	"Accept-Encoding":     {},
+	"Cache-Control":       {},
+	"Pragma":              {},
+	"If-None-Match":       {},
+	"If-Modified-Since":   {},
+	"If-Match":            {},
+	"If-Unmodified-Since": {},
+	"If-Range":            {},
+	"X-Forwarded-For":     {},
+	"X-Forwarded-Host":    {},
+	"X-Forwarded-Proto":   {},
+	"X-Real-Ip":           {},
 }
 
 var cachedManagedResponseHeaders = map[string]struct{}{
@@ -59,7 +66,7 @@ func SetCORS(w http.ResponseWriter) {
 	h := w.Header()
 	h.Set("Access-Control-Allow-Origin", "*")
 	h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
-	h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-Id")
+	h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Cache-Control, X-Request-Id")
 }
 
 func RequestID(r *http.Request) string {
@@ -173,6 +180,55 @@ func UpstreamForbidsSharedCache(cc string) bool {
 	}
 	lower := strings.ToLower(cc)
 	return strings.Contains(lower, "no-store") || strings.Contains(lower, "private")
+}
+
+// ClientRequestsRevalidation reports whether the client sent RFC 9111 Cache-Control
+// directives (no-cache or max-age=0) requesting synchronous origin revalidation.
+func ClientRequestsRevalidation(r *http.Request) bool {
+	for _, hdr := range r.Header.Values("Cache-Control") {
+		for _, part := range splitHeaderDirectives(hdr) {
+			name, val, hasVal := strings.Cut(part, "=")
+			name = strings.ToLower(strings.TrimSpace(name))
+			if name == "no-cache" {
+				return true
+			}
+			if name == "max-age" && hasVal {
+				v := strings.Trim(strings.TrimSpace(val), `"`)
+				if v == "0" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func splitHeaderDirectives(s string) []string {
+	var parts []string
+	start := 0
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && inQuote {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if c == ',' && !inQuote {
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
 }
 
 func ClientOrigin(r *http.Request) string {

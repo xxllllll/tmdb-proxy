@@ -24,6 +24,11 @@ import (
 	"github.com/xxllllll/tmdb-proxy/internal/upstream"
 )
 
+type diskOp struct {
+	entry     *cache.Entry
+	deleteKey string
+}
+
 // Handler is the HTTP entrypoint for the unified TMDB + TVDB media proxy.
 type Handler struct {
 	cfg     config.Config
@@ -38,10 +43,11 @@ type Handler struct {
 	imgSF      singleflight.Group
 	bgInflight sync.Map // cacheKey -> struct{}
 
-	diskWriteCh chan *cache.Entry
-	bgCtx       context.Context
-	bgCancel    context.CancelFunc
-	bgWG        sync.WaitGroup
+	diskOpCh chan diskOp
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	revalWG  sync.WaitGroup
+	diskWG   sync.WaitGroup
 }
 
 type Dependencies struct {
@@ -70,40 +76,47 @@ func NewHandler(deps Dependencies) *Handler {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	h := &Handler{
-		cfg:         deps.Config,
-		mem:         deps.Mem,
-		disk:        deps.Disk,
-		clients:     deps.Clients,
-		metrics:     reg,
-		logger:      logger,
-		now:         now,
-		diskWriteCh: make(chan *cache.Entry, 256),
-		bgCtx:       bgCtx,
-		bgCancel:    bgCancel,
+		cfg:      deps.Config,
+		mem:      deps.Mem,
+		disk:     deps.Disk,
+		clients:  deps.Clients,
+		metrics:  reg,
+		logger:   logger,
+		now:      now,
+		diskOpCh: make(chan diskOp, 512),
+		bgCtx:    bgCtx,
+		bgCancel: bgCancel,
 	}
 
 	if h.disk != nil {
-		for range 2 {
-			h.bgWG.Add(1)
-			go h.diskWriteWorker()
-		}
+		h.diskWG.Add(1)
+		go h.diskOpWorker()
 	}
 
 	return h
 }
 
-// Close cancels background revalidations and drains pending async disk writes.
+// Close cancels background revalidations, waits for them to exit, then drains pending disk operations.
 func (h *Handler) Close() {
 	h.bgCancel()
-	close(h.diskWriteCh)
-	h.bgWG.Wait()
+	h.revalWG.Wait()
+	close(h.diskOpCh)
+	h.diskWG.Wait()
 }
 
-func (h *Handler) diskWriteWorker() {
-	defer h.bgWG.Done()
-	for entry := range h.diskWriteCh {
-		if err := h.disk.PutBytes(entry, h.cfg.CacheMaxEntryBytes); err != nil && !errors.Is(err, cache.ErrEntryTooLarge) {
-			h.logger.Warn("cache.disk.write_failed", "key", entry.Meta.Key, "error", err)
+func (h *Handler) diskOpWorker() {
+	defer h.diskWG.Done()
+	for op := range h.diskOpCh {
+		if op.deleteKey != "" {
+			if err := h.disk.Delete(op.deleteKey); err != nil {
+				h.logger.Warn("cache.disk.delete_failed", "key", op.deleteKey, "error", err)
+			}
+			continue
+		}
+		if op.entry != nil {
+			if err := h.disk.PutBytes(op.entry, h.cfg.CacheMaxEntryBytes); err != nil && !errors.Is(err, cache.ErrEntryTooLarge) {
+				h.logger.Warn("cache.disk.write_failed", "key", op.entry.Meta.Key, "error", err)
+			}
 		}
 	}
 }
@@ -113,9 +126,19 @@ func (h *Handler) enqueueDiskWrite(entry *cache.Entry) {
 		return
 	}
 	select {
-	case h.diskWriteCh <- entry:
+	case h.diskOpCh <- diskOp{entry: entry}:
 	default:
 		// Drop async L2 write under heavy backpressure; L1 already holds the entry.
+	}
+}
+
+func (h *Handler) enqueueDiskDelete(key string) {
+	if h.disk == nil || key == "" {
+		return
+	}
+	select {
+	case h.diskOpCh <- diskOp{deleteKey: key}:
+	case <-h.bgCtx.Done():
 	}
 }
 
@@ -344,12 +367,13 @@ func (h *Handler) serveHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 type apiFetchResult struct {
-	entry        *cache.Entry // populated when cacheable or for uniform response writing
-	rawHeaders   http.Header
-	cached       bool
-	isNegative   bool
-	attempts     int
-	retryReason  string
+	entry       *cache.Entry // populated when cacheable or for uniform response writing
+	rawHeaders  http.Header
+	cached      bool
+	revalidated bool
+	isNegative  bool
+	attempts    int
+	retryReason string
 }
 
 func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request, route router.Route, pq router.ParsedQuery, audit *reqAudit) {
@@ -361,30 +385,44 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request, route router
 		return
 	}
 
+	forceRevalidate := ClientRequestsRevalidation(r)
+	var existingEntry *cache.Entry
+
 	// 1. Check L1 memory cache.
 	if entry, st := h.mem.Get(cacheKey); st != cache.StateMiss {
-		h.serveCachedAPI(w, r, route, cleanQuery, cacheKey, entry, st, true, audit)
-		return
+		if !forceRevalidate {
+			h.serveCachedAPI(w, r, route, cleanQuery, cacheKey, entry, st, true, audit)
+			return
+		}
+		existingEntry = entry
 	}
 
-	// 2. Check L2 disk cache.
-	if h.disk != nil {
+	// 2. Check L2 disk cache (skip when L1 already holds a live entry, including negative 404).
+	if existingEntry == nil && h.disk != nil {
 		if entry, st, err := h.disk.GetBytes(cacheKey); err == nil && st != cache.StateMiss && entry != nil {
-			h.mem.Set(entry)
-			h.serveCachedAPI(w, r, route, cleanQuery, cacheKey, entry, st, false, audit)
-			return
+			if !forceRevalidate {
+				h.mem.Set(entry)
+				h.serveCachedAPI(w, r, route, cleanQuery, cacheKey, entry, st, false, audit)
+				return
+			}
+			existingEntry = entry
 		}
 	}
 
-	// 3. Cache miss -> singleflight fetch from upstream.
-	h.metrics.IncCache(route.Provider, "miss")
-	audit.cacheResult = "miss"
+	// 3. Cache miss or forced revalidation -> singleflight fetch from upstream.
+	if forceRevalidate {
+		h.metrics.IncCache(route.Provider, "revalidate")
+		audit.cacheResult = "revalidate"
+	} else {
+		h.metrics.IncCache(route.Provider, "miss")
+		audit.cacheResult = "miss"
+	}
 
 	reqHeaders := BuildUpstreamHeaders(r.Header, true)
 	val, err, shared := h.apiSF.Do(cacheKey, func() (any, error) {
 		ctx, cancel := context.WithTimeout(h.bgCtx, h.cfg.UpstreamRequestTimeout)
 		defer cancel()
-		return h.fetchAPI(ctx, route, cleanQuery, reqHeaders, cacheKey, nil)
+		return h.fetchAPI(ctx, route, cleanQuery, reqHeaders, cacheKey, existingEntry)
 	})
 	if shared {
 		audit.singleflightHit = true
@@ -398,16 +436,25 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request, route router
 	res := val.(*apiFetchResult)
 	audit.upstreamAttempts = res.attempts
 	audit.retryReason = res.retryReason
-	if res.isNegative {
+	xCache := "MISS"
+	if res.revalidated {
+		audit.cacheResult = "revalidated"
+		xCache = "REVALIDATED"
+	} else if res.isNegative {
 		audit.cacheResult = "store_negative"
 	} else if res.cached {
-		audit.cacheResult = "store"
+		if forceRevalidate {
+			audit.cacheResult = "refresh"
+			xCache = "REFRESH"
+		} else {
+			audit.cacheResult = "store"
+		}
 	}
 
 	if !res.cached && res.rawHeaders != nil {
 		CopyResponseHeaders(w.Header(), res.rawHeaders, true)
 	}
-	h.writeAPIResponse(w, r, route, res.entry, "MISS")
+	h.writeAPIResponse(w, r, route, res.entry, xCache)
 }
 
 func (h *Handler) serveCachedAPI(
@@ -443,23 +490,25 @@ func (h *Handler) serveCachedAPI(
 	// Stale: serve immediately and revalidate asynchronously in background.
 	audit.cacheResult = "stale"
 	h.metrics.IncCache(route.Provider, "stale")
-	h.triggerAPIRevalidate(route, cleanQuery, BuildUpstreamHeaders(r.Header, true), cacheKey, entry.Meta)
+	h.triggerAPIRevalidate(route, cleanQuery, BuildUpstreamHeaders(r.Header, true), cacheKey, entry)
 	h.writeAPIResponse(w, r, route, entry, "STALE")
 }
 
-func (h *Handler) triggerAPIRevalidate(route router.Route, cleanQuery string, reqHeaders http.Header, cacheKey string, oldMeta cache.Meta) {
+func (h *Handler) triggerAPIRevalidate(route router.Route, cleanQuery string, reqHeaders http.Header, cacheKey string, existingEntry *cache.Entry) {
 	if _, loaded := h.bgInflight.LoadOrStore(cacheKey, struct{}{}); loaded {
 		return
 	}
-	h.bgWG.Add(1)
+	h.revalWG.Add(1)
 	go func() {
-		defer h.bgWG.Done()
+		defer h.revalWG.Done()
 		defer h.bgInflight.Delete(cacheKey)
 
-		ctx, cancel := context.WithTimeout(h.bgCtx, h.cfg.UpstreamRequestTimeout)
-		defer cancel()
-
-		if _, err := h.fetchAPI(ctx, route, cleanQuery, reqHeaders, cacheKey, &oldMeta); err != nil {
+		_, err, _ := h.apiSF.Do(cacheKey, func() (any, error) {
+			ctx, cancel := context.WithTimeout(h.bgCtx, h.cfg.UpstreamRequestTimeout)
+			defer cancel()
+			return h.fetchAPI(ctx, route, cleanQuery, reqHeaders, cacheKey, existingEntry)
+		})
+		if err != nil {
 			h.logger.Debug("cache.revalidate.failed",
 				"provider", route.Provider,
 				"key", cacheKey,
@@ -475,16 +524,18 @@ func (h *Handler) fetchAPI(
 	cleanQuery string,
 	reqHeaders http.Header,
 	cacheKey string,
-	conditional *cache.Meta,
+	existingEntry *cache.Entry,
 ) (*apiFetchResult, error) {
 	cli := h.clients[route.Provider]
 	headers := reqHeaders.Clone()
-	if conditional != nil {
-		if conditional.ETag != "" {
-			headers.Set("If-None-Match", conditional.ETag)
+	canRevalidate := existingEntry != nil && !existingEntry.Meta.IsNegative() &&
+		(existingEntry.Meta.ETag != "" || existingEntry.Meta.LastModified != "")
+	if canRevalidate {
+		if existingEntry.Meta.ETag != "" {
+			headers.Set("If-None-Match", existingEntry.Meta.ETag)
 		}
-		if conditional.LastModified != "" {
-			headers.Set("If-Modified-Since", conditional.LastModified)
+		if existingEntry.Meta.LastModified != "" {
+			headers.Set("If-Modified-Since", existingEntry.Meta.LastModified)
 		}
 	}
 
@@ -503,17 +554,28 @@ func (h *Handler) fetchAPI(
 	now := h.now()
 	status := res.Response.StatusCode
 
-	// 304 Not Modified during background revalidation: extend TTL in place.
-	if status == http.StatusNotModified && conditional != nil {
+	// 304 Not Modified during background or synchronous revalidation: extend TTL in place.
+	if status == http.StatusNotModified && canRevalidate {
 		h.metrics.IncUpstream304(route.Provider)
-		storedAt := now.Unix()
-		expiresAt := now.Add(route.FreshTTL).Unix()
-		staleUntil := now.Add(route.FreshTTL + route.StaleTTL).Unix()
-		h.mem.RefreshMeta(cacheKey, storedAt, expiresAt, staleUntil)
-		if h.disk != nil {
-			_ = h.disk.RefreshMeta(cacheKey, storedAt, expiresAt, staleUntil)
+		refreshed := &cache.Entry{
+			Meta: existingEntry.Meta,
+			Body: existingEntry.Body,
 		}
+		refreshed.Meta.StoredAt = now.Unix()
+		refreshed.Meta.ExpiresAt = now.Add(route.FreshTTL).Unix()
+		refreshed.Meta.StaleUntil = now.Add(route.FreshTTL + route.StaleTTL).Unix()
+		if etag := res.Response.Header.Get("ETag"); etag != "" {
+			refreshed.Meta.ETag = etag
+		}
+		if lm := res.Response.Header.Get("Last-Modified"); lm != "" {
+			refreshed.Meta.LastModified = lm
+		}
+		h.mem.Set(refreshed)
+		h.enqueueDiskWrite(refreshed)
 		return &apiFetchResult{
+			entry:       refreshed,
+			cached:      true,
+			revalidated: true,
 			attempts:    res.Attempts,
 			retryReason: res.RetryReason,
 		}, nil
@@ -555,12 +617,16 @@ func (h *Handler) fetchAPI(
 		h.enqueueDiskWrite(entry)
 		out.cached = true
 	} else if !forbidCache && status == http.StatusNotFound && h.cfg.NegativeTTL > 0 {
-		// Negative 404 entries stay in L1 memory only to avoid disk churn.
+		// Negative 404 entries stay in L1 memory only; remove any stale L2 200 entry.
 		entry.Meta.ExpiresAt = now.Add(h.cfg.NegativeTTL).Unix()
 		entry.Meta.StaleUntil = entry.Meta.ExpiresAt
 		h.mem.Set(entry)
+		h.enqueueDiskDelete(cacheKey)
 		out.cached = true
 		out.isNegative = true
+	} else if existingEntry != nil && (forbidCache || status == http.StatusNotFound) {
+		h.mem.Delete(cacheKey)
+		h.enqueueDiskDelete(cacheKey)
 	}
 
 	return out, nil
@@ -771,9 +837,9 @@ func (h *Handler) triggerImageRevalidate(route router.Route, cleanQuery string, 
 	if _, loaded := h.bgInflight.LoadOrStore(cacheKey, struct{}{}); loaded {
 		return
 	}
-	h.bgWG.Add(1)
+	h.revalWG.Add(1)
 	go func() {
-		defer h.bgWG.Done()
+		defer h.revalWG.Done()
 		defer h.bgInflight.Delete(cacheKey)
 
 		ctx, cancel := context.WithTimeout(h.bgCtx, h.cfg.UpstreamRequestTimeout)

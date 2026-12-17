@@ -6,6 +6,13 @@ import (
 	"time"
 )
 
+func TestDefaultTTL(t *testing.T) {
+	cfg := Default()
+	if cfg.APITTL != 1*time.Hour || cfg.APIStaleTTL != 24*time.Hour {
+		t.Fatalf("unexpected default API TTL: fresh=%v stale=%v", cfg.APITTL, cfg.APIStaleTTL)
+	}
+}
+
 func TestLoadFromEnvOverridesAndValidation(t *testing.T) {
 	t.Setenv("ADDR", ":8080")
 	t.Setenv("CACHE_DIR", "")

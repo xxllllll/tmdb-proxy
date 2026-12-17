@@ -16,8 +16,8 @@ services:
       CACHE_MAX_ENTRY_MB: 32
       CACHE_SHARE_PUBLIC: "true"
       REWRITE_TMDB_CONFIG_IMAGE_HOST: "false"
-      API_TTL: 72h
-      API_STALE_TTL: 168h
+      API_TTL: 1h
+      API_STALE_TTL: 24h
       API_SHORT_TTL: 30m
       API_SHORT_STALE_TTL: 2h
       IMAGE_TTL: 720h

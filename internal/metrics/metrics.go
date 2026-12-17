@@ -38,6 +38,7 @@ type providerCounters struct {
 	cacheMemHit      atomic.Int64
 	cacheDiskHit     atomic.Int64
 	cacheStale       atomic.Int64
+	cacheRevalidate  atomic.Int64
 	cacheMiss        atomic.Int64
 	cacheNegativeHit atomic.Int64
 	cacheBypass      atomic.Int64
@@ -104,6 +105,8 @@ func (r *Registry) IncCache(provider, result string) {
 		c.cacheDiskHit.Add(1)
 	case "stale":
 		c.cacheStale.Add(1)
+	case "revalidate":
+		c.cacheRevalidate.Add(1)
 	case "miss":
 		c.cacheMiss.Add(1)
 	case "negative_hit":
@@ -197,6 +200,7 @@ func (r *Registry) WritePrometheus(w io.Writer, snap Snapshot) {
 		add(fmt.Sprintf(`provider=%q,result="mem_hit"`, p.provider), p.cacheMemHit.Load())
 		add(fmt.Sprintf(`provider=%q,result="miss"`, p.provider), p.cacheMiss.Load())
 		add(fmt.Sprintf(`provider=%q,result="negative_hit"`, p.provider), p.cacheNegativeHit.Load())
+		add(fmt.Sprintf(`provider=%q,result="revalidate"`, p.provider), p.cacheRevalidate.Load())
 		add(fmt.Sprintf(`provider=%q,result="stale"`, p.provider), p.cacheStale.Load())
 	})
 	writeSeries("media_proxy_circuit_open_total", func(p *providerCounters, add func(string, int64)) {

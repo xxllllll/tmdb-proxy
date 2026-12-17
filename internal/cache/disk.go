@@ -319,6 +319,30 @@ func (c *DiskCache) PutBytes(entry *Entry, maxBodyBytes int64) error {
 	return w.Commit()
 }
 
+// Delete removes a cached entry from disk if present.
+func (c *DiskCache) Delete(key string) error {
+	if c == nil {
+		return nil
+	}
+	path := c.pathForKey(key)
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	c.entries.Add(-1)
+	c.bytes.Add(-info.Size())
+	return nil
+}
+
 // RefreshMeta rewrites metadata timestamps for an existing disk entry (used on 304 Not Modified).
 func (c *DiskCache) RefreshMeta(key string, storedAt, expiresAt, staleUntil int64) error {
 	if c == nil {
